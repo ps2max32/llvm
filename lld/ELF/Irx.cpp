@@ -304,28 +304,39 @@ void elf::addIrxTables(Ctx &ctx) {
     return s;
   };
 
-  // The import tables.
+  // The import tables: one per library name, as ps2sdk's modules have them.
+  // ILBs that describe the same library add their entries to its table, whose
+  // version is that of the first.
   DenseMap<CachedHashStringRef, const IrxLibrary *> provider;
-  for (const IrxLibrary &lib : ctx.irxLibraries) {
-    auto sec = std::make_unique<IrxImportSection>(ctx, lib);
+  struct Table {
+    std::unique_ptr<IrxImportSection> sec;
     SmallVector<StringRef, 0> names;
-    DenseSet<StringRef> seen;
+  };
+  SmallVector<Table, 0> tables;
+  DenseMap<CachedHashStringRef, size_t> tableOf;
+  for (const IrxLibrary &lib : ctx.irxLibraries) {
+    auto [it, inserted] =
+        tableOf.try_emplace(CachedHashStringRef(lib.name), tables.size());
+    if (inserted)
+      tables.push_back({std::make_unique<IrxImportSection>(ctx, lib), {}});
+    Table &t = tables[it->second];
     for (auto [index, name] : lib.entries) {
-      if (!seen.insert(name).second)
-        continue;
       Symbol *s = ctx.symtab->find(name);
-      if (!s || !s->isUndefined())
+      // Undefined until defined below: a name listed again is skipped.
+      if (!s || !s->isUndefined() || provider.count(CachedHashStringRef(name)))
         continue;
-      sec->indices.push_back(index);
-      names.push_back(name);
+      t.sec->indices.push_back(index);
+      t.names.push_back(name);
       provider[CachedHashStringRef(name)] = &lib;
     }
-    if (names.empty())
+  }
+  for (Table &t : tables) {
+    if (t.names.empty())
       continue;
-    for (auto [i, name] : llvm::enumerate(names))
-      define(name, STT_FUNC, tableHeaderSize + 8 * i, 8, sec.get());
-    ctx.inputSections.push_back(sec.get());
-    ctx.in.irxTables.push_back(std::move(sec));
+    for (auto [i, name] : llvm::enumerate(t.names))
+      define(name, STT_FUNC, tableHeaderSize + 8 * i, 8, t.sec.get());
+    ctx.inputSections.push_back(t.sec.get());
+    ctx.in.irxTables.push_back(std::move(t.sec));
   }
 
   // A name that another library lists too: the first one is used.

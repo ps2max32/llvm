@@ -93,6 +93,23 @@
 # TWO-NEXT: 0x00000040 6f746865 72000000 54000000 68000000
 # TWO-NEXT: 0x00000050 00000000 0800e003 00000000
 
+## Two ILBs of one library make one import table, with the version of the
+## first; that a name is in both is no conflict.
+# RUN: llvm-mc -filetype=obj -triple=mipsel -mcpu=mips1 same.s -o same.o
+# RUN: ld.lld --irx same.o lib.ilb stdio2.ilb -o same.irx 2>&1 \
+# RUN:   | FileCheck --allow-empty --implicit-check-not=warning --check-prefix=SAMEW %s
+# RUN: llvm-readelf -s -x .text same.irx | FileCheck --check-prefix=SAME %s
+# SAMEW-NOT: warning
+# SAME:      00000024 8 FUNC GLOBAL DEFAULT 2 printf
+# SAME-NEXT: 0000002c 8 FUNC GLOBAL DEFAULT 2 puts
+## The code (the calls relaxed to bal), then the one stdio table: version
+## 1.2, printf (4), puts (7).
+# SAME:      Hex dump of section '.text':
+# SAME-NEXT: 0x00000000 08001104 00000000 08001104 00000000
+# SAME-NEXT: 0x00000010 0000e041 00000000 02010000 73746469
+# SAME-NEXT: 0x00000020 6f000000 0800e003 04000024 0800e003
+# SAME-NEXT: 0x00000030 07000024 00000000 00000000
+
 ## Errors.
 # RUN: not ld.lld --irx a.o lib.ilb other.ilb --irx-export=bad-export.ilb \
 # RUN:   -o /dev/null 2>&1 | FileCheck --check-prefix=UNDEF %s
@@ -224,3 +241,21 @@ E 000 _start
 #IOP-ILB#
 L test
 E 001 mine
+
+#--- same.s
+  .set noreorder
+  .text
+  .globl _start
+_start:
+  jal   printf
+  nop
+  jal   puts
+  nop
+
+#--- stdio2.ilb
+#IOP-ILB#
+L stdio
+V 0103
+F 0000
+E 004 printf
+E 007 puts
