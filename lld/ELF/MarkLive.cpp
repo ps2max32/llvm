@@ -395,10 +395,10 @@ void MarkLive<ELFT, TrackWhyLive>::run() {
   // A PS2 IOP module (--irx): its exports, which only the export table made
   // by the linker refers to, and its irx_id, which only .iopmod does.
   if (ctx.arg.irx) {
-    if (ctx.irxExport) {
-      markSymbol(ctx.symtab->find(("_exp_" + ctx.irxExport->name).str()),
+    for (const IrxLibrary &lib : ctx.irxExports) {
+      markSymbol(ctx.symtab->find(("_exp_" + lib.name).str()),
                  "the IRX's export table");
-      for (auto [index, name] : ctx.irxExport->entries)
+      for (auto [index, name] : lib.entries)
         markSymbol(ctx.symtab->find(name), "exported by the IRX");
     }
     markSymbol(ctx.symtab->find("_irx_id"), "the IRX's module information");

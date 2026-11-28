@@ -693,8 +693,8 @@ struct Ctx : CommonLinkerContext {
   InStruct in;
   // ILB inputs of a PS2 IOP module (--irx), in command line order.
   SmallVector<IrxLibrary, 0> irxLibraries;
-  // Its exports (--irx-export).
-  IrxLibrary *irxExport = nullptr;
+  // Its exports (--irx-export): an export table per library.
+  SmallVector<IrxLibrary, 0> irxExports;
   // The addresses of the jal and j that --irx-relax turns into bal and b.
   SmallVector<uint64_t, 0> irxBranches;
 

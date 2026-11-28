@@ -77,6 +77,22 @@
 # GC:      Hex dump of section '.iopmod':
 # GC-NEXT: 0x00000000 50000000
 
+## An ILB with two libraries: an export table for each, one after the other at
+## the start of .text, in the file's order.
+# RUN: ld.lld --irx --gc-sections gc.o --irx-export=exports2.ilb -o two.irx
+# RUN: llvm-readelf -s -x .text two.irx | FileCheck --check-prefix=TWO %s
+# TWO-DAG: 00000000 52 OBJECT GLOBAL DEFAULT 2 _exp_test
+# TWO-DAG: 00000034 40 OBJECT GLOBAL DEFAULT 2 _exp_other
+## The second table: magic, next, version 3.1, name, entry 0 points to its
+## function that only returns (at 0x54), entry 1 to mine, 0, that function.
+# TWO:      Hex dump of section '.text':
+# TWO-NEXT: 0x00000000 0000c041 00000000 02010000 74657374
+# TWO-NEXT: 0x00000010 00000000 5c000000 2c000000 2c000000
+# TWO-NEXT: 0x00000020 2c000000 68000000 00000000 0800e003
+# TWO-NEXT: 0x00000030 00000000 0000c041 00000000 01030000
+# TWO-NEXT: 0x00000040 6f746865 72000000 54000000 68000000
+# TWO-NEXT: 0x00000050 00000000 0800e003 00000000
+
 ## Errors.
 # RUN: not ld.lld --irx a.o lib.ilb other.ilb --irx-export=bad-export.ilb \
 # RUN:   -o /dev/null 2>&1 | FileCheck --check-prefix=UNDEF %s
@@ -86,6 +102,9 @@
 # RUN: not ld.lld a.o --irx-export=exports.ilb -o /dev/null 2>&1 \
 # RUN:   | FileCheck --check-prefix=NOIRX %s
 # NOIRX: error: --irx-export may not be used without --irx
+# RUN: not ld.lld --irx gc.o --irx-export=twice.ilb -o /dev/null 2>&1 \
+# RUN:   | FileCheck --check-prefix=TWICE %s
+# TWICE: error: twice.ilb: library test is listed twice
 
 #--- a.s
   .set noreorder
@@ -184,3 +203,24 @@ E 004 nothere
 #IOP-ILB#
 L bad
 X 123
+
+#--- exports2.ilb
+#IOP-ILB#
+L test
+V 0102
+F 0000
+E 000 _start
+E 004 mine
+#IOP-ILB#
+L other
+V 0301
+F 0000
+E 001 mine
+
+#--- twice.ilb
+#IOP-ILB#
+L test
+E 000 _start
+#IOP-ILB#
+L test
+E 001 mine

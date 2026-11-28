@@ -271,22 +271,28 @@ void elf::readIrxExport(Ctx &ctx) {
   }
   SmallVector<IrxLibrary, 0> exp;
   readIrxLibraries(ctx, *mb, exp);
-  if (exp.size() != 1) {
-    Err(ctx) << ctx.arg.irxExport << ": --irx-export needs one library, not "
-             << Twine(exp.size()).str();
-    return;
-  }
-  ctx.irxExport = make<IrxLibrary>(std::move(exp[0]));
-  // Only the export table refers to them, and it is made after LTO.
-  for (auto [index, name] : ctx.irxExport->entries)
-    if (Symbol *s = ctx.symtab->find(name))
-      s->isUsedInRegularObj = true;
+  // A module exports each library once; RegisterLibraryEntries refuses a
+  // second one with the same name.
+  DenseSet<CachedHashStringRef> names;
+  for (const IrxLibrary &lib : exp)
+    if (!names.insert(CachedHashStringRef(lib.name)).second) {
+      Err(ctx) << ctx.arg.irxExport << ": library " << lib.name
+               << " is listed twice";
+      return;
+    }
+  ctx.irxExports = std::move(exp);
+  // Only the export tables refer to them, and they are made after LTO.
+  for (const IrxLibrary &lib : ctx.irxExports)
+    for (auto [index, name] : lib.entries)
+      if (Symbol *s = ctx.symtab->find(name))
+        s->isUsedInRegularObj = true;
 }
 
 // Defines the symbols that the ILB inputs provide and that are still undefined,
 // as stubs in an import table per library; the first ILB that lists a name
-// provides it, as with archives. With --irx-export, writes the export table at
-// the start of .text and defines _exp_<name>.
+// provides it, as with archives. With --irx-export, writes an export table per
+// library at the start of .text, in the file's order, and defines _exp_<name>
+// for each.
 void elf::addIrxTables(Ctx &ctx) {
   auto define = [&](StringRef name, uint8_t type, uint64_t value, uint64_t size,
                     SectionBase *sec) {
@@ -334,34 +340,33 @@ void elf::addIrxTables(Ctx &ctx) {
                     << " (" << lib.file << ")";
       }
 
-  if (!ctx.irxExport)
-    return;
-  IrxLibrary *lib = ctx.irxExport;
-  auto sec = std::make_unique<IrxExportSection>(ctx, *lib);
-  uint32_t count = 0;
-  for (auto [index, name] : lib->entries)
-    count = std::max(count, index + 1);
-  sec->slots.assign(count, nullptr);
-  for (auto [index, name] : lib->entries) {
-    Symbol *s = ctx.symtab->find(name);
-    if (!s || !s->isDefined()) {
-      Err(ctx) << ctx.arg.irxExport << ": exported " << name
-               << " is not defined";
-      continue;
+  for (auto [n, lib] : llvm::enumerate(ctx.irxExports)) {
+    auto sec = std::make_unique<IrxExportSection>(ctx, lib);
+    uint32_t count = 0;
+    for (auto [index, name] : lib.entries)
+      count = std::max(count, index + 1);
+    sec->slots.assign(count, nullptr);
+    for (auto [index, name] : lib.entries) {
+      Symbol *s = ctx.symtab->find(name);
+      if (!s || !s->isDefined()) {
+        Err(ctx) << ctx.arg.irxExport << ": exported " << name
+                 << " is not defined";
+        continue;
+      }
+      sec->slots[index] = s;
     }
-    sec->slots[index] = s;
+    Defined *retOnly =
+        make<Defined>(ctx, ctx.internalFile, "", STB_LOCAL, STV_DEFAULT,
+                      STT_FUNC, sec->retOnlyOffset(), 8, sec.get());
+    for (auto [i, s] : llvm::enumerate(sec->slots))
+      sec->addReloc(
+          {R_ABS, R_MIPS_32, tableHeaderSize + 4 * i, 0, s ? s : retOnly});
+    define(ctx.saver.save(Twine("_exp_") + lib.name), STT_OBJECT, 0,
+           sec->getSize(), sec.get());
+    // First in .text, where ps2sdk's modules have them.
+    ctx.inputSections.insert(ctx.inputSections.begin() + n, sec.get());
+    ctx.in.irxTables.push_back(std::move(sec));
   }
-  Defined *retOnly =
-      make<Defined>(ctx, ctx.internalFile, "", STB_LOCAL, STV_DEFAULT, STT_FUNC,
-                    sec->retOnlyOffset(), 8, sec.get());
-  for (auto [i, s] : llvm::enumerate(sec->slots))
-    sec->addReloc(
-        {R_ABS, R_MIPS_32, tableHeaderSize + 4 * i, 0, s ? s : retOnly});
-  define(ctx.saver.save(Twine("_exp_") + lib->name), STT_OBJECT, 0,
-         sec->getSize(), sec.get());
-  // First in .text, where ps2sdk's modules have it.
-  ctx.inputSections.insert(ctx.inputSections.begin(), sec.get());
-  ctx.in.irxTables.push_back(std::move(sec));
 }
 
 static IopModSection &iopMod(Ctx &ctx) {
