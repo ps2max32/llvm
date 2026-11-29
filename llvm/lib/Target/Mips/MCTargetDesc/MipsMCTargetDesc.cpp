@@ -307,7 +307,15 @@ public:
     unsigned NumOps = Inst.getNumOperands();
     if (NumOps == 0)
       return false;
-    switch (Info->get(Inst.getOpcode()).operands()[NumOps - 1].OperandType) {
+    // Only branches and calls have a target: the last immediate of any other
+    // instruction (a shift amount, an offset, a COP0 register number) is not
+    // an address.
+    const MCInstrDesc &Desc = Info->get(Inst.getOpcode());
+    if (!Desc.isBranch() && !Desc.isCall())
+      return false;
+    if (!Inst.getOperand(NumOps - 1).isImm())
+      return false;
+    switch (Desc.operands()[NumOps - 1].OperandType) {
     case MCOI::OPERAND_UNKNOWN:
     case MCOI::OPERAND_IMMEDIATE: {
       // j, jal, jalx, jals
