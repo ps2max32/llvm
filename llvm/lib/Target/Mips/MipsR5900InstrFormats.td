@@ -66,6 +66,28 @@ class MTBP_FM_R5900<bits<3> funct> : StdArch {
 }
 
 //===----------------------------------------------------------------------===//
+//  R5900 Performance counter move instruction formats
+//  COP0 rs=0 (MF) or 4 (MT), rd=25, reg in bits 5-1, bit 0: 1 counter, 0 control
+//  mfpc $rt, reg = 0x4000c801 | (rt << 16) | (reg << 1)
+//  mtpc $rt, reg = 0x4080c801 | (rt << 16) | (reg << 1)
+//  mfps $rt, 0   = 0x4000c800 | (rt << 16)
+//  mtps $rt, 0   = 0x4080c800 | (rt << 16)
+//===----------------------------------------------------------------------===//
+
+class PERF_FM_R5900<bits<5> rs, bit counter> : StdArch {
+  bits<5> rt;
+  bits<5> reg;
+  bits<32> Inst;
+  let Inst{31 -26} = 0x10; // COP0
+  let Inst{25 -21} = rs;   // MF or MT
+  let Inst{20 -16} = rt;
+  let Inst{15 -11} = 0x19; // rd = 25
+  let Inst{10 -6} = 0;
+  let Inst{5 -1} = reg;
+  let Inst{0} = counter;
+}
+
+//===----------------------------------------------------------------------===//
 //  R5900 COP0 Branch instruction format
 //  BC0F: 0x41000000 | offset, BC0T: 0x41010000 | offset
 //===----------------------------------------------------------------------===//

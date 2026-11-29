@@ -209,7 +209,7 @@ def : InstRW<[R5900WritePipe1], (instrs PREF, CACHE, SYNC, MFC0, MTC0, DMFC0,
                                  RDHWR, RDHWR64, EI_R5900, DI_R5900, MFBPC,
                                  MFIAB, MFIABM, MFDAB, MFDABM, MFDVB, MFDVBM, MTBPC,
                                  MTIAB, MTIABM, MTDAB, MTDABM, MTDVB,
-                                 MTDVBM)>;
+                                 MTDVBM, MFPC, MTPC, MFPS, MTPS)>;
 
 // COP2 (VU0 macro mode) loads, stores and moves
 def : InstRW<[R5900WriteLoad], (instrs LWC2, LDC2, MFC2, MTC2, DMFC2, DMTC2)>;

@@ -104,6 +104,20 @@ let Predicates = [IsR5900] in {
     def MTDVBM : InstSE<(outs), (ins GPR32Opnd:$rt), "mtdvbm\t$rt", [],
                         FrmFR, "mtdvbm">,
                  MTBP_FM_R5900<7>;
+    // Performance counters (PCR0/PCR1) and their control register (PCCR).
+    // A SYNC.P must follow MTPC and MTPS.
+    def MFPC : InstSE<(outs GPR32Opnd:$rt), (ins uimm1:$reg), "mfpc\t$rt, $reg",
+                      [], FrmFR, "mfpc">,
+               PERF_FM_R5900<0, 1>;
+    def MTPC : InstSE<(outs), (ins GPR32Opnd:$rt, uimm1:$reg), "mtpc\t$rt, $reg",
+                      [], FrmFR, "mtpc">,
+               PERF_FM_R5900<4, 1>;
+    def MFPS : InstSE<(outs GPR32Opnd:$rt), (ins uimmz:$reg), "mfps\t$rt, $reg",
+                      [], FrmFR, "mfps">,
+               PERF_FM_R5900<0, 0>;
+    def MTPS : InstSE<(outs), (ins GPR32Opnd:$rt, uimmz:$reg), "mtps\t$rt, $reg",
+                      [], FrmFR, "mtps">,
+               PERF_FM_R5900<4, 0>;
     // COP0 conditional branches (branch on COP0 condition)
     let isBranch = 1, isTerminator = 1, hasDelaySlot = 1 in {
       def BC0F : InstSE<(outs), (ins brtarget:$offset), "bc0f\t$offset", [],
