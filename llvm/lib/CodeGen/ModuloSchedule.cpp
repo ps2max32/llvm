@@ -2437,6 +2437,7 @@ void ModuloScheduleExpanderMVE::updateInstrUse(
       // iteration and PhiVRMap is referenced. If MI is in the epilog block, the
       // value is defined in the kernel block and KernelVRMap is referenced.
       NewReg = (*PrevVRMap)[PrevVRMap->size() - (DiffStage - PhaseNum)][DefReg];
+    assert(NewReg.isValid() && "no new register for a use in the loop");
 
     const TargetRegisterClass *NRC =
         MRI.constrainRegClass(NewReg, MRI.getRegClass(OrigReg));
@@ -2511,8 +2512,10 @@ void ModuloScheduleExpanderMVE::generatePhi(
   // Stage  1a 0b              Prolog#1
   // Stage  2+ 1a 0b           Kernel Unroll#0
 
-  for (MachineOperand &DefMO : OrigMI->defs()) {
-    if (!DefMO.isReg() || DefMO.isDead())
+  // all_defs(), not defs(): an INLINEASM's outputs are not its leading
+  // operands, so defs() is empty for it and its results would get no phi.
+  for (MachineOperand &DefMO : OrigMI->all_defs()) {
+    if (DefMO.isDead() || !DefMO.getReg().isVirtual())
       continue;
     Register OrigReg = DefMO.getReg();
     auto NewReg = KernelVRMap[UnrollNum].find(OrigReg);
