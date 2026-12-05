@@ -80,7 +80,6 @@ private:
   void expandLoadACC(MachineBasicBlock &MBB, Iter I, unsigned RegSize);
   void expandStoreACC(MachineBasicBlock &MBB, Iter I, unsigned MFHiOpc,
                       unsigned MFLoOpc, unsigned RegSize);
-  void expandLoadACC_R5900(MachineBasicBlock &MBB, Iter I);
   void expandStoreACC_R5900(MachineBasicBlock &MBB, Iter I);
   bool expandCopy(MachineBasicBlock &MBB, Iter I);
   bool expandCopyACC(MachineBasicBlock &MBB, Iter I, unsigned MFHiOpc,
@@ -125,10 +124,10 @@ bool ExpandPseudo::expandInstr(MachineBasicBlock &MBB, Iter I) {
     expandStoreCCond(MBB, I);
     break;
   case Mips::LOAD_ACC64:
-    if (Subtarget.isR5900()) {
-      expandLoadACC_R5900(MBB, I);
-      break;
-    }
+    // Also on the R5900: PMTHL.LW would restore HI:LO in one instruction,
+    // but it writes words 2 of HI and LO too (pipe 1's HI1/LO1), which may
+    // hold a live DIV1/MULT1 result. STORE_ACC64's PMFHL.LW + SD leave LO
+    // at FI and HI at FI + 4, as expandLoadACC reads them.
     expandLoadACC(MBB, I, 4);
     break;
   case Mips::LOAD_ACC64DSP:
@@ -275,24 +274,6 @@ void ExpandPseudo::expandStoreACC_R5900(MachineBasicBlock &MBB, Iter I) {
   // PMFHL.LW extracts HI:LO into a GPR64: rd[31:0]=LO, rd[63:32]=HI
   BuildMI(MBB, I, DL, TII.get(Mips::PMFHL_LW), VR);
   TII.storeRegToStack(MBB, I, VR, true, FI, RC, 0);
-}
-
-void ExpandPseudo::expandLoadACC_R5900(MachineBasicBlock &MBB, Iter I) {
-  // R5900 optimization: load a single GPR64 value and use PMTHL.LW
-  // to restore HI:LO in one instruction.
-  //   ld $vr, FI
-  //   pmthl.lw $vr
-
-  assert(I->getOperand(0).isReg() && I->getOperand(1).isFI());
-
-  const TargetRegisterClass *RC = &Mips::GPR64RegClass;
-  Register VR = MRI.createVirtualRegister(RC);
-  Register FI = I->getOperand(1).getIndex();
-  DebugLoc DL = I->getDebugLoc();
-
-  TII.loadRegFromStack(MBB, I, VR, FI, RC, 0);
-  // PMTHL.LW moves GPR64 to HI:LO: LO[31:0]=rs[31:0], HI[31:0]=rs[63:32]
-  BuildMI(MBB, I, DL, TII.get(Mips::PMTHL_LW)).addReg(VR, RegState::Kill);
 }
 
 bool ExpandPseudo::expandCopy(MachineBasicBlock &MBB, Iter I) {

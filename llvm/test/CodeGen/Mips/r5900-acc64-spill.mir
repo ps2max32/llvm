@@ -1,0 +1,29 @@
+# RUN: llc -mtriple=mips64el -mcpu=r5900 -target-abi n32 -run-pass=prolog-epilog -verify-machineinstrs -o - %s | FileCheck %s
+
+# A spilled pipe 0 accumulator is restored by LW + MTLO/MTHI, not PMTHL.LW:
+# PMTHL.LW writes pipe 1's LO1/HI1 too, here the live result of DIV1.
+
+---
+name:            restore_beside_div1
+tracksRegLiveness: true
+stack:
+  - { id: 0, type: spill-slot, size: 8, alignment: 8 }
+body:             |
+  bb.0:
+    liveins: $r4, $r5
+
+    ; CHECK-LABEL: name: restore_beside_div1
+    ; CHECK: PMFHL_LW
+    ; CHECK-NOT: PMTHL_LW
+    ; CHECK: $lo0 = COPY
+    ; CHECK: $hi0 = COPY
+    ; CHECK-NOT: PMTHL_LW
+    ; CHECK: PseudoMFLO1
+    $ac0 = PseudoSDIV $r4, $r5
+    STORE_ACC64 killed $ac0, %stack.0, 0
+    DIV1 $r5, $r4, implicit-def $hi1, implicit-def $lo1
+    $ac0 = LOAD_ACC64 %stack.0, 0
+    $r2 = PseudoMFLO1 killed $ac1
+    $r3 = PseudoMFHI killed $ac0
+    RetRA implicit $r2, implicit $r3
+...

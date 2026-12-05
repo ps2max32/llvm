@@ -377,10 +377,11 @@ let Predicates = [IsR5900] in {
       : InstSE<(outs GPR64Opnd:$rd), (ins), "pmfhl.sh\t$rd", [], FrmR>,
       R5900_MMI_PMFHL_FM<0b00100>;
 
-  // PMTHL.LW - Move GPR64 to HI:LO in word units
-  // LO[31:0] = rs[31:0], HI[31:0] = rs[63:32]
-  // This is the inverse of PMFHL.LW, used for restoring HI:LO from a GPR64.
-  let Defs = [HI0, LO0],
+  // PMTHL.LW - Move GPR to HI:LO in word units
+  // LO[31:0] = rs[31:0], HI[31:0] = rs[63:32], and pipe 1's too:
+  // LO[95:64] = rs[95:64] (LO1), HI[95:64] = rs[127:96] (HI1). Not used to
+  // restore a spilled HI:LO (it would clobber a live DIV1/MULT1 result).
+  let Defs = [HI0, LO0, HI1, LO1],
       DecoderNamespace = "R5900" in def PMTHL_LW
       : InstSE<(outs), (ins GPR64Opnd:$rs), "pmthl.lw\t$rs", [], FrmR>,
       R5900_MMI_PMTHL_FM<0b00000>;
