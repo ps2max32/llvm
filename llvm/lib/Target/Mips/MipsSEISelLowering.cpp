@@ -1950,9 +1950,53 @@ static SDValue performR5900BITCASTCombine(SDNode *N, SelectionDAG &DAG,
   EVT VT = N->getValueType(0);
   SDValue Src = N->getOperand(0);
   if (!Subtarget.isR5900() || !isR5900MMIType(VT) ||
-      Src.getOpcode() != ISD::BUILD_VECTOR || Src.getValueType() != MVT::v2i64)
+      Src.getValueType() != MVT::v2i64)
     return SDValue();
   SDLoc DL(N);
+
+  // A shuffle of the doublewords of two vectors: PCPYLD (both low ones) or
+  // PCPYUD (both high ones). Left to the type legalizer, the v2i64 shuffle
+  // would become doubleword loads and a v4i32 BUILD_VECTOR (DSRL32, PEXTLW
+  // and PCPYLD for each vector).
+  if (auto *SV = dyn_cast<ShuffleVectorSDNode>(Src)) {
+    int M0 = SV->getMaskElt(0), M1 = SV->getMaskElt(1);
+    SDValue A = SV->getOperand(0), B = SV->getOperand(1);
+    // Rd = {lo: X.dw[I], hi: Y.dw[I]}, I = 0 (PCPYLD) or 1 (PCPYUD).
+    SDValue X, Y;
+    unsigned Opc;
+    auto Pick = [&](int M) { return M < 2 ? A : B; };
+    if (M0 >= 0 && M1 >= 0 && (M0 & 1) == (M1 & 1)) {
+      X = Pick(M0);
+      Y = Pick(M1);
+      Opc = (M0 & 1) ? Mips::PCPYUD : Mips::PCPYLD;
+    } else {
+      return SDValue();
+    }
+    // A v2i64 load becomes a load of VT (LQ) for all its users: a v2i64
+    // load still used by the other shuffle of a pair would be split into
+    // doubleword loads by the type legalizer.
+    auto ToMMI = [&](SDValue V) {
+      auto *Ld = dyn_cast<LoadSDNode>(V);
+      if (!Ld || !ISD::isNormalLoad(Ld) || !Ld->isSimple())
+        return DAG.getBitcast(VT, V);
+      SDValue NewLd = DAG.getLoad(VT, SDLoc(Ld), Ld->getChain(),
+                                  Ld->getBasePtr(), Ld->getMemOperand());
+      DAG.ReplaceAllUsesOfValueWith(V, DAG.getBitcast(MVT::v2i64, NewLd));
+      DAG.ReplaceAllUsesOfValueWith(SDValue(Ld, 1), NewLd.getValue(1));
+      return NewLd;
+    };
+    bool Same = X == Y;
+    X = ToMMI(X);
+    Y = Same ? X : ToMMI(Y);
+    // PCPYLD rd, rs, rt: rd = {lo: rt.dw0, hi: rs.dw0}.
+    // PCPYUD rd, rs, rt: rd = {lo: rs.dw1, hi: rt.dw1}.
+    if (Opc == Mips::PCPYLD)
+      return SDValue(DAG.getMachineNode(Opc, DL, VT, Y, X), 0);
+    return SDValue(DAG.getMachineNode(Opc, DL, VT, X, Y), 0);
+  }
+
+  if (Src.getOpcode() != ISD::BUILD_VECTOR)
+    return SDValue();
   auto ToVector = [&](SDValue X) {
     return DAG.getTargetInsertSubreg(
         Mips::sub_64, DL, VT,
