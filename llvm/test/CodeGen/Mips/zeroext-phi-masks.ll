@@ -12,20 +12,20 @@ declare zeroext i16 @callback(i32)
 define zeroext i8 @read_byte(i32 %index) {
 ; MIPS3-LABEL: read_byte:
 ; MIPS3:       # %bb.0: # %entry
-; MIPS3-NEXT:    sll $4, $4, 0
+; MIPS3-NEXT:    sll $3, $4, 0
 ; MIPS3-NEXT:    addiu $1, $zero, 1
-; MIPS3-NEXT:    andi $3, $4, 3
-; MIPS3-NEXT:    bne $3, $1, .LBB0_2
+; MIPS3-NEXT:    andi $4, $3, 3
+; MIPS3-NEXT:    bne $4, $1, .LBB0_2
 ; MIPS3-NEXT:    nop
 ; MIPS3-NEXT:  # %bb.1: # %ramload
 ; MIPS3-NEXT:    lui $1, %hi(ram)
 ; MIPS3-NEXT:    lw $1, %lo(ram)($1)
-; MIPS3-NEXT:    addu $1, $1, $4
+; MIPS3-NEXT:    addu $1, $1, $3
 ; MIPS3-NEXT:    jr $ra
 ; MIPS3-NEXT:    lbu $2, 0($1)
 ; MIPS3-NEXT:  .LBB0_2: # %other
 ; MIPS3-NEXT:    addiu $1, $zero, 2
-; MIPS3-NEXT:    bne $3, $1, .LBB0_4
+; MIPS3-NEXT:    bne $4, $1, .LBB0_4
 ; MIPS3-NEXT:    addiu $2, $zero, 255
 ; MIPS3-NEXT:  # %bb.3: # %call
 ; MIPS3-NEXT:    addiu $sp, $sp, -16
@@ -33,7 +33,7 @@ define zeroext i8 @read_byte(i32 %index) {
 ; MIPS3-NEXT:    sd $ra, 8($sp) # 8-byte Folded Spill
 ; MIPS3-NEXT:    .cfi_offset 31, -8
 ; MIPS3-NEXT:    jal callback
-; MIPS3-NEXT:    nop
+; MIPS3-NEXT:    sll $4, $3, 0
 ; MIPS3-NEXT:    srl $1, $2, 3
 ; MIPS3-NEXT:    ld $ra, 8($sp) # 8-byte Folded Reload
 ; MIPS3-NEXT:    andi $2, $1, 255
@@ -44,21 +44,21 @@ define zeroext i8 @read_byte(i32 %index) {
 ;
 ; R5900-LABEL: read_byte:
 ; R5900:       # %bb.0: # %entry
-; R5900-NEXT:    sll $4, $4, 0
+; R5900-NEXT:    sll $3, $4, 0
 ; R5900-NEXT:    addiu $1, $zero, 1
-; R5900-NEXT:    andi $3, $4, 3
-; R5900-NEXT:    bne $3, $1, .LBB0_2
+; R5900-NEXT:    andi $4, $3, 3
+; R5900-NEXT:    bne $4, $1, .LBB0_2
 ; R5900-NEXT:    nop
 ; R5900-NEXT:  # %bb.1: # %ramload
 ; R5900-NEXT:    lui $1, %hi(ram)
 ; R5900-NEXT:    lw $1, %lo(ram)($1)
-; R5900-NEXT:    addu $1, $1, $4
+; R5900-NEXT:    addu $1, $1, $3
 ; R5900-NEXT:    jr $ra
 ; R5900-NEXT:    lbu $2, 0($1)
 ; R5900-NEXT:    .p2align 3
 ; R5900-NEXT:  .LBB0_2: # %other
 ; R5900-NEXT:    addiu $1, $zero, 2
-; R5900-NEXT:    bne $3, $1, .LBB0_4
+; R5900-NEXT:    bne $4, $1, .LBB0_4
 ; R5900-NEXT:    addiu $2, $zero, 255
 ; R5900-NEXT:  # %bb.3: # %call
 ; R5900-NEXT:    addiu $sp, $sp, -16
@@ -66,7 +66,7 @@ define zeroext i8 @read_byte(i32 %index) {
 ; R5900-NEXT:    sd $ra, 8($sp) # 8-byte Folded Spill
 ; R5900-NEXT:    .cfi_offset 31, -8
 ; R5900-NEXT:    jal callback
-; R5900-NEXT:    nop
+; R5900-NEXT:    sll $4, $3, 0
 ; R5900-NEXT:    srl $1, $2, 3
 ; R5900-NEXT:    ld $ra, 8($sp) # 8-byte Folded Reload
 ; R5900-NEXT:    andi $2, $1, 255

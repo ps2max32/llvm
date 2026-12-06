@@ -964,6 +964,31 @@ def : MipsPat<(i64 (sext_like (i32 (sra GPR32:$src, GPR32:$src2)))),
               (INSERT_SUBREG (i64 (IMPLICIT_DEF)),
               (SRAV GPR32:$src, GPR32:$src2), sub_32)>;
 
+// The 32-bit address of a symbol (N32): LUI and ADDIU sign extend too. Calls
+// sign extend their 32-bit arguments, so an address passed to a function
+// would get an extra SLL (or a separate ADDIU and ADDU) without these.
+multiclass SextSymbolPats<SDNode node> {
+  def : MipsPat<(i64 (sext_like (i32 (MipsHi node:$in)))),
+                (INSERT_SUBREG (i64 (IMPLICIT_DEF)), (LUi node:$in), sub_32)>;
+  def : MipsPat<(i64 (sext_like (i32 (MipsLo node:$in)))),
+                (INSERT_SUBREG (i64 (IMPLICIT_DEF)),
+                (ADDiu R0, node:$in), sub_32)>;
+  def : MipsPat<(i64 (sext_like (i32 (add GPR32:$hi, (MipsLo node:$lo))))),
+                (INSERT_SUBREG (i64 (IMPLICIT_DEF)),
+                (ADDiu GPR32:$hi, node:$lo), sub_32)>;
+  def : MipsPat<(i64 (sext_like (i32 (MipsWrapper GPR32:$gp, node:$in)))),
+                (INSERT_SUBREG (i64 (IMPLICIT_DEF)),
+                (ADDiu GPR32:$gp, node:$in), sub_32)>;
+}
+let AdditionalPredicates = [NotInMicroMips] in {
+  defm : SextSymbolPats<tglobaladdr>, ISA_MIPS3, GPR_64;
+  defm : SextSymbolPats<tblockaddress>, ISA_MIPS3, GPR_64;
+  defm : SextSymbolPats<tjumptable>, ISA_MIPS3, GPR_64;
+  defm : SextSymbolPats<tconstpool>, ISA_MIPS3, GPR_64;
+  defm : SextSymbolPats<texternalsym>, ISA_MIPS3, GPR_64;
+  defm : SextSymbolPats<tglobaltlsaddr>, ISA_MIPS3, GPR_64;
+}
+
 //===----------------------------------------------------------------------===//
 // Instruction aliases
 //===----------------------------------------------------------------------===//

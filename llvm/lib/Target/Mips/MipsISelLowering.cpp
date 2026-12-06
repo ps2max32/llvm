@@ -4067,7 +4067,15 @@ MipsTargetLowering::LowerCall(TargetLowering::CallLoweringInfo &CLI,
       UseUpperBits = true;
       [[fallthrough]];
     case CCValAssign::AExt:
-      Arg = DAG.getNode(ISD::ANY_EXTEND, DL, LocVT, Arg);
+      // The N32/N64 psABI keeps a 32-bit value sign-extended in a 64-bit
+      // register, also one without signext such as an N32 pointer:
+      // hand-written callees (memcpy) and GCC's code rely on it. ANY_EXTEND
+      // would let a value truncated from an i64 go with its upper bits.
+      Arg = DAG.getNode(!UseUpperBits && ValVT == MVT::i32 &&
+                                LocVT == MVT::i64
+                            ? ISD::SIGN_EXTEND
+                            : ISD::ANY_EXTEND,
+                        DL, LocVT, Arg);
       break;
     }
 
@@ -4581,7 +4589,12 @@ MipsTargetLowering::LowerReturn(SDValue Chain, CallingConv::ID CallConv,
       UseUpperBits = true;
       [[fallthrough]];
     case CCValAssign::AExt:
-      Val = DAG.getNode(ISD::ANY_EXTEND, DL, VA.getLocVT(), Val);
+      // As for arguments (LowerCall): a 32-bit value sign-extended.
+      Val = DAG.getNode(!UseUpperBits && VA.getValVT() == MVT::i32 &&
+                                VA.getLocVT() == MVT::i64
+                            ? ISD::SIGN_EXTEND
+                            : ISD::ANY_EXTEND,
+                        DL, VA.getLocVT(), Val);
       break;
     case CCValAssign::ZExtUpper:
       UseUpperBits = true;
