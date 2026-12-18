@@ -5,6 +5,9 @@
 # Five upper instructions and two lower ones take five words. The field move
 # ADDy.x d, vf0, s is MR32.x d, s in the lower pipe: four words.
 
+# MOVE.x d, s is ADD.x d, vf0, s in the upper pipe, but not for the bits of
+# integers (MOVE_BITS): the VU has no denormals.
+
 # With a flag test in the loop the move stays an ADD, which writes the flags.
 ---
 name: move_to_lower
@@ -72,21 +75,24 @@ body: |
   ; CHECK-NEXT:   successors: %bb.1(0x40000000), %bb.2(0x40000000)
   ; CHECK-NEXT:   liveins: $vf1, $vf2, $vf3, $vf4, $vf5, $vf6, $vi3, $vi6
   ; CHECK-NEXT: {{  $}}
-  ; CHECK-NEXT:   BUNDLE implicit-def dead $vf7, implicit-def $vi3, implicit $vf1, implicit killed $vi3 {
-  ; CHECK-NEXT:     dead $vf7 = MUL 15, $vf1, $vf1
+  ; CHECK-NEXT:   BUNDLE implicit-def dead $vf7, implicit-def $sf, implicit-def $vi3, implicit $vf1, implicit killed $vi3 {
+  ; CHECK-NEXT:     dead $vf7 = MUL 15, $vf1, $vf1, implicit-def dead $sf
   ; CHECK-NEXT:     $vi3 = IADDI killed $vi3, 1
   ; CHECK-NEXT:   }
-  ; CHECK-NEXT:   BUNDLE implicit-def dead $vf8, implicit-def dead $vi7, implicit $vf2 {
-  ; CHECK-NEXT:     dead $vf8 = MUL 15, $vf2, $vf2
-  ; CHECK-NEXT:     dead $vi7 = FSAND 1
+  ; CHECK-NEXT:   dead $vf8 = MUL 15, $vf2, $vf2, implicit-def $sf
+  ; CHECK-NEXT:   NOP
+  ; CHECK-NEXT:   NOP
+  ; CHECK-NEXT:   NOP
+  ; CHECK-NEXT:   BUNDLE implicit-def dead $vf9, implicit-def $sf, implicit-def dead $vi7, implicit $vf3, implicit $sf {
+  ; CHECK-NEXT:     dead $vf9 = MUL 15, $vf3, $vf3, implicit-def dead $sf
+  ; CHECK-NEXT:     dead $vi7 = FSAND 1, implicit $sf
   ; CHECK-NEXT:   }
-  ; CHECK-NEXT:   dead $vf9 = MUL 15, $vf3, $vf3
-  ; CHECK-NEXT:   BUNDLE implicit-def dead $vf10, implicit $vf4, implicit $vi3, implicit $vi6 {
-  ; CHECK-NEXT:     dead $vf10 = MUL 15, $vf4, $vf4
+  ; CHECK-NEXT:   BUNDLE implicit-def dead $vf10, implicit-def $sf, implicit $vf4, implicit $vi3, implicit $vi6 {
+  ; CHECK-NEXT:     dead $vf10 = MUL 15, $vf4, $vf4, implicit-def dead $sf
   ; CHECK-NEXT:     IBNE $vi3, $vi6, %bb.1
   ; CHECK-NEXT:   }
-  ; CHECK-NEXT:   BUNDLE implicit-def $vf5, implicit $vf0, implicit $vf6, implicit killed $vf5 {
-  ; CHECK-NEXT:     $vf5 = ADDy 8, $vf0, $vf6, implicit killed $vf5
+  ; CHECK-NEXT:   BUNDLE implicit-def $vf5, implicit-def $sf, implicit $vf0, implicit $vf6, implicit killed $vf5 {
+  ; CHECK-NEXT:     $vf5 = ADDy 8, $vf0, $vf6, implicit killed $vf5, implicit-def dead $sf
   ; CHECK-NEXT:     DELAY_SLOT
   ; CHECK-NEXT:   }
   ; CHECK-NEXT: {{  $}}
@@ -100,13 +106,105 @@ body: |
     successors: %bb.1, %bb.2
     liveins: $vf1, $vf2, $vf3, $vf4, $vf5, $vf6, $vi3, $vi6
 
-    $vf7 = MUL 15, $vf1, $vf1
-    $vf8 = MUL 15, $vf2, $vf2
-    $vf9 = MUL 15, $vf3, $vf3
-    $vf10 = MUL 15, $vf4, $vf4
-    $vf5 = ADDy 8, $vf0, $vf6, implicit $vf5
+    $vf7 = MUL 15, $vf1, $vf1, implicit-def dead $sf
+    $vf8 = MUL 15, $vf2, $vf2, implicit-def $sf
+    $vf9 = MUL 15, $vf3, $vf3, implicit-def dead $sf
+    $vf10 = MUL 15, $vf4, $vf4, implicit-def dead $sf
+    $vf5 = ADDy 8, $vf0, $vf6, implicit $vf5, implicit-def dead $sf
     $vi3 = IADDI $vi3, 1
-    $vi7 = FSAND 1
+    $vi7 = FSAND 1, implicit $sf
+    IBNE $vi3, $vi6, %bb.1
+    DSNOP
+
+  bb.2:
+    PROGRAM_END
+...
+---
+name: move_to_upper
+tracksRegLiveness: true
+body: |
+  ; CHECK-LABEL: name: move_to_upper
+  ; CHECK: bb.0:
+  ; CHECK-NEXT:   successors: %bb.1(0x80000000)
+  ; CHECK-NEXT:   liveins: $vf5, $vf6, $vi3, $vi6
+  ; CHECK-NEXT: {{  $}}
+  ; CHECK-NEXT: bb.1:
+  ; CHECK-NEXT:   successors: %bb.1(0x40000000), %bb.2(0x40000000)
+  ; CHECK-NEXT:   liveins: $vf5, $vf6, $vi3, $vi6
+  ; CHECK-NEXT: {{  $}}
+  ; CHECK-NEXT:   BUNDLE implicit-def $vf5, implicit-def $vi3, implicit $vf0, implicit $vf6, implicit killed $vf5, implicit killed $vi3 {
+  ; CHECK-NEXT:     $vf5 = ADD 8, $vf0, $vf6, implicit killed $vf5
+  ; CHECK-NEXT:     $vi3 = IADDI killed $vi3, 3
+  ; CHECK-NEXT:   }
+  ; CHECK-NEXT:   dead $vf7 = LQ 15, -3, $vi3
+  ; CHECK-NEXT:   dead $vf8 = LQ 15, -2, $vi3
+  ; CHECK-NEXT:   IBNE $vi3, $vi6, %bb.1
+  ; CHECK-NEXT:   BUNDLE implicit-def dead $vf9, implicit $vi3 {
+  ; CHECK-NEXT:     dead $vf9 = LQ 15, -1, $vi3
+  ; CHECK-NEXT:     DELAY_SLOT
+  ; CHECK-NEXT:   }
+  ; CHECK-NEXT: {{  $}}
+  ; CHECK-NEXT: bb.2:
+  ; CHECK-NEXT:   PROGRAM_END
+  bb.0:
+    successors: %bb.1
+    liveins: $vf5, $vf6, $vi3, $vi6
+
+  bb.1:
+    successors: %bb.1, %bb.2
+    liveins: $vf5, $vf6, $vi3, $vi6
+
+    $vf7 = LQ 15, 0, $vi3
+    $vf8 = LQ 15, 1, $vi3
+    $vf9 = LQ 15, 2, $vi3
+    $vf5 = MOVE 8, $vf6, implicit $vf5
+    $vi3 = IADDI $vi3, 3
+    NOP
+    IBNE $vi3, $vi6, %bb.1
+    DSNOP
+
+  bb.2:
+    PROGRAM_END
+...
+---
+name: bits_stay
+tracksRegLiveness: true
+body: |
+  ; CHECK-LABEL: name: bits_stay
+  ; CHECK: bb.0:
+  ; CHECK-NEXT:   successors: %bb.1(0x80000000)
+  ; CHECK-NEXT:   liveins: $vf5, $vf6, $vi3, $vi6
+  ; CHECK-NEXT: {{  $}}
+  ; CHECK-NEXT: bb.1:
+  ; CHECK-NEXT:   successors: %bb.1(0x40000000), %bb.2(0x40000000)
+  ; CHECK-NEXT:   liveins: $vf5, $vf6, $vi3, $vi6
+  ; CHECK-NEXT: {{  $}}
+  ; CHECK-NEXT:   $vi3 = IADDI killed $vi3, 3
+  ; CHECK-NEXT:   dead $vf7 = LQ 15, -3, $vi3
+  ; CHECK-NEXT:   dead $vf8 = LQ 15, -2, $vi3
+  ; CHECK-NEXT:   dead $vf9 = LQ 15, -1, $vi3
+  ; CHECK-NEXT:   IBNE $vi3, $vi6, %bb.1
+  ; CHECK-NEXT:   BUNDLE implicit-def $vf5, implicit $vf6, implicit killed $vf5 {
+  ; CHECK-NEXT:     $vf5 = MOVE_BITS 8, $vf6, implicit killed $vf5
+  ; CHECK-NEXT:     DELAY_SLOT
+  ; CHECK-NEXT:   }
+  ; CHECK-NEXT: {{  $}}
+  ; CHECK-NEXT: bb.2:
+  ; CHECK-NEXT:   PROGRAM_END
+  bb.0:
+    successors: %bb.1
+    liveins: $vf5, $vf6, $vi3, $vi6
+
+  bb.1:
+    successors: %bb.1, %bb.2
+    liveins: $vf5, $vf6, $vi3, $vi6
+
+    $vf7 = LQ 15, 0, $vi3
+    $vf8 = LQ 15, 1, $vi3
+    $vf9 = LQ 15, 2, $vi3
+    $vf5 = MOVE_BITS 8, $vf6, implicit $vf5
+    $vi3 = IADDI $vi3, 3
+    NOP
     IBNE $vi3, $vi6, %bb.1
     DSNOP
 

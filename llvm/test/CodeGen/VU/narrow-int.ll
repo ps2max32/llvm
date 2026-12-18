@@ -174,17 +174,19 @@ define void @vector_index() {
 define void @mixed_lanes() {
 ; CHECK-LABEL: mixed_lanes:
 ; CHECK:       ; %bb.0:
-; CHECK-NEXT:    nop loi 0x00000080
+; CHECK-NEXT:    nop loi 0x43000000
 ; CHECK-NEXT:    addi.x vf1, vf0, i lq.xyzw vf2, 1(vi0)
 ; CHECK-NEXT:    ftoi0.x vf2, vf2 nop
 ; CHECK-NEXT:    addx.xyz vf1, vf0, vf1x nop
 ; CHECK-NEXT:    nop mtir vi1, vf2x
 ; CHECK-NEXT:    nop mr32.w vf1, vf1
+; CHECK-NEXT:    ftoi0.xyzw vf1, vf1 nop
 ; CHECK-NEXT:    nop mfir.x vf1, vi1
 ; CHECK-NEXT:    nop mfir.y vf1, vi1
 ; CHECK-NEXT:    nop mfir.z vf1, vi1
 ; CHECK-NEXT:    nop sq.xyzw vf1, 2(vi0)
 ; CHECK-NEXT:    nop[e] nop
+; CHECK-NEXT:    nop nop
 ; CHECK-NEXT:    nop nop
   %v = load <4 x float>, ptr inttoptr (i16 16 to ptr)
   %d = extractelement <4 x float> %v, i32 0
@@ -202,15 +204,13 @@ define void @mixed_lanes() {
 define void @const_vector() {
 ; CHECK-LABEL: const_vector:
 ; CHECK:       ; %bb.0:
-; CHECK-NEXT:    nop loi 0x00000001
-; CHECK-NEXT:    addi.x vf1, vf0, i loi 0x00000002
-; CHECK-NEXT:    addi.x vf2, vf0, i loi 0x00000080
-; CHECK-NEXT:    addi.x vf4, vf0, i nop
-; CHECK-NEXT:    addx.x vf3, vf0, vf1x nop
-; CHECK-NEXT:    addx.y vf3, vf0, vf2x nop
-; CHECK-NEXT:    addx.z vf3, vf0, vf4x nop
-; CHECK-NEXT:    nop mr32.w vf3, vf1
-; CHECK-NEXT:    nop sq.xyzw vf3, 2(vi0)
+; CHECK-NEXT:    maxw.xyzw vf2, vf0, vf0w loi 0x40000000
+; CHECK-NEXT:    addi.x vf1, vf0, i loi 0x43000000
+; CHECK-NEXT:    addi.x vf3, vf0, i nop
+; CHECK-NEXT:    addx.y vf2, vf0, vf1x nop
+; CHECK-NEXT:    addx.z vf2, vf0, vf3x nop
+; CHECK-NEXT:    ftoi0.xyzw vf1, vf2 nop
+; CHECK-NEXT:    nop sq.xyzw vf1, 2(vi0)
 ; CHECK-NEXT:    nop[e] nop
 ; CHECK-NEXT:    nop nop
 ; CHECK-NEXT:    nop nop

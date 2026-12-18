@@ -14,7 +14,8 @@
 //
 // The VU has no integer vector unit: an integer vector operation is done
 // lane by lane first (the vector is built again for the users that need
-// it), so that its lanes are narrowed like the scalars.
+// it), so that its lanes are narrowed like the scalars. A select of a whole
+// int4 stays one: it keeps all 32 bits, such as those of a GIF register.
 //
 //===----------------------------------------------------------------------===//
 
@@ -70,6 +71,13 @@ static FixedVectorType *intVector(Type *T) {
              : nullptr;
 }
 
+/// A select of a whole int4, for which the VU has a form (VUISD::SELECT_BITS).
+static bool isInt4Select(const Instruction &I) {
+  auto *VT = dyn_cast<FixedVectorType>(I.getType());
+  return isa<SelectInst>(I) && VT && VT->getNumElements() == 4 &&
+         VT->getElementType()->isIntegerTy(32);
+}
+
 /// Integer vector operations lane by lane, and the lanes that are extracted
 /// found where they come from:
 ///  - a lane of a vector of lanes twice as wide (HLSL's uint4, <4 x i32>,
@@ -81,7 +89,8 @@ bool VUNarrowInt::scalarizeVectors(Function &F) {
   bool Changed = false;
   SmallVector<Instruction *, 16> Ops;
   for (Instruction &I : instructions(F)) {
-    if (isa<BinaryOperator, SelectInst>(I) && intVector(I.getType()))
+    if (isa<BinaryOperator, SelectInst>(I) && intVector(I.getType()) &&
+        !isInt4Select(I))
       Ops.push_back(&I);
     else if (isa<ICmpInst>(I) && intVector(I.getOperand(0)->getType()))
       Ops.push_back(&I);

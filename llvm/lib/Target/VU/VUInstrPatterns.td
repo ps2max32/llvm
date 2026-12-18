@@ -54,6 +54,10 @@ def VUmerge : SDNode<"VUISD::MERGE", SDTypeProfile<1, 3, [SDTCisVT<0, v4f32>,
                      SDTCisSameAs<1, 0>, SDTCisSameAs<2, 0>,
                      SDTCisVT<3, i32>]>>;
 
+// Every field from the next one, w from x: MR32, exact for every value.
+def VUrotate : SDNode<"VUISD::ROTATE", SDTypeProfile<1, 1, [
+                      SDTCisVT<0, v4i32>, SDTCisVT<1, v4i32>]>>;
+
 // Insert a VI register, sign-extended to 32 bits, into field $f of an
 // integer vector.
 def VUinsertvi : SDNode<"VUISD::INSERT_VI", SDTypeProfile<1, 3, [
@@ -170,15 +174,18 @@ let Constraints = "$d = $src" in
 def INSERT_ROT : VUPseudo<(outs VF:$d), (ins VF:$src, VF:$s, i16imm:$f), [],
                           IIC_VULower>;
 
-// Insert Q into field f of src: ADDq.<f> d, vf0, q, MULq.w d, vf0, q for w.
+def : Pat<(VUrotate (v4i32 VF:$s)), (MR32 15, VF:$s)>;
+
 // Fields of s into the same fields of src: MOVE<m> d, s, a lower
 // instruction, exact for every value. VUFoldInsertField writes them in place
-// when s has no other reader.
+// when s has no other reader. With the bit MergeBits in $m the fields are the
+// bits of integers.
 let Constraints = "$d = $src" in
 def MERGE_FIELDS : VUPseudo<(outs VF:$d), (ins VF:$src, VF:$s, i32imm:$m),
     [(set (v4f32 VF:$d), (VUmerge (v4f32 VF:$src), (v4f32 VF:$s), timm:$m))],
     IIC_VULower>;
 
+// Insert Q into field f of src: ADDq.<f> d, vf0, q, MULq.w d, vf0, q for w.
 // VUFoldQ makes it from an INSERT_FIELD of a division result.
 let Constraints = "$d = $src" in
 def INSERT_Q : VUPseudo<(outs VF:$d), (ins VF:$src, QR:$q, i16imm:$f), [],
@@ -190,14 +197,19 @@ def INSERT_VI : VUPseudo<(outs VF:$d), (ins VF:$src, VI:$s, i32imm:$f),
     [(set (v4i32 VF:$d), (VUinsertvi (v4i32 VF:$src), (i16 VI:$s), timm:$f))],
     IIC_VULower>;
 
+def : Pat<(v4i32 (VUinsertvi (v4i32 VF:$src), (i16 0), timm:$f)),
+          (INSERT_VI VF:$src, (i16 VI0), timm:$f)>;
+
 // Clipping (llvm.vu.clip, llvm.vu.fcand). FCAND writes VI1 (VI1R, a class of
 // one register, like ACC and Q); the pseudos give the result a register
 // operand. A CLIP and the test that reads its flags are one instruction for
 // the pipeliner (VUISD::CLIP_TEST), so they stay in one stage; the clipping
 // flags (CF) order them after register allocation, and VUHazards keeps the
 // test 4 cycles after the CLIP.
-let Uses = [CF] in
+let Uses = [CF] in {
 def FCAND_VI1 : VUPseudo<(outs VI1R:$d), (ins uimm24:$m), [], IIC_VULower>;
+def FCOR_VI1 : VUPseudo<(outs VI1R:$d), (ins uimm24:$m), [], IIC_VULower>;
+}
 let Defs = [CF], Uses = [CF] in
 def CLIP_FCAND : VUPseudo<(outs VI1R:$d), (ins VF:$fs, VF:$ft, uimm24:$m),
                           [], IIC_VUClipTest>;
@@ -207,8 +219,33 @@ def VUclipTest : SDNode<"VUISD::CLIP_TEST", SDTypeProfile<1, 3, [
                         [SDNPHasChain]>;
 def : Pat<(int_vu_clip (v4f32 VF:$fs), (v4f32 VF:$ft)), (CLIP VF:$fs, VF:$ft)>;
 def : Pat<(i16 (int_vu_fcand timm:$m)), (FCAND_VI1 timm:$m)>;
+def : Pat<(i16 (int_vu_fcor timm:$m)), (FCOR_VI1 timm:$m)>;
+def : Pat<(i16 (int_vu_fcget)), (FCGET)>;
 def : Pat<(i16 (VUclipTest (v4f32 VF:$fs), (v4f32 VF:$ft), timm:$m)),
           (CLIP_FCAND VF:$fs, VF:$ft, timm:$m)>;
+
+// A float comparison for a branch: field $fa of $a minus field $fb of $b, and
+// the bits $m of its status flags (1: zero, 2: negative), as SUB<fb>.<fa> and
+// FSAND. The difference itself is not used. One instruction until after
+// register allocation (VUFlagTests).
+def VUflagsub : SDNode<"VUISD::FLAG_SUB", SDTypeProfile<1, 5, [
+                       SDTCisVT<0, i16>, SDTCisVT<1, v4f32>, SDTCisVT<2, i32>,
+                       SDTCisVT<3, v4f32>, SDTCisVT<4, i32>,
+                       SDTCisVT<5, i32>]>>;
+def FLAG_SUB : VUPseudo<(outs VI:$d, VF:$t),
+                        (ins VF:$a, i32imm:$fa, VF:$b, i32imm:$fb, i32imm:$m),
+                        [], IIC_VUClipTest>;
+
+// $c != 0 ? $x : $y for values that are the bits of integers: a branch, as the
+// products of BLEND would make most of them 0.
+def VUselectbits : SDNode<"VUISD::SELECT_BITS", SDTypeProfile<1, 3, [
+                          SDTCisVT<0, v4f32>, SDTCisVT<1, i16>,
+                          SDTCisVT<2, v4f32>, SDTCisVT<3, v4f32>]>>;
+let usesCustomInserter = 1 in
+def SELECT_BITS : VUPseudo<(outs VF:$d), (ins VI:$c, VF:$x, VF:$y),
+                           [(set v4f32:$d, (VUselectbits i16:$c, v4f32:$x,
+                                                         v4f32:$y))],
+                           IIC_VULower>;
 
 // Negation: LOI -1.0; MULi.xyzw d, s, i
 let Defs = [I] in
@@ -340,6 +377,12 @@ def : Pat<(sub VI:$a, VI:$b), (ISUB VI:$a, VI:$b)>;
 def : Pat<(sub 0, VI:$b), (ISUB (i16 VI0), VI:$b)>;
 def : Pat<(and VI:$a, VI:$b), (IAND VI:$a, VI:$b)>;
 def : Pat<(or VI:$a, VI:$b), (IOR VI:$a, VI:$b)>;
+// There is no IXOR: a ^ b = (a | b) - (a & b). A pattern, not a lowering:
+// the combiner makes the XOR of that again.
+def : Pat<(xor VI:$a, VI:$b), (ISUB (IOR VI:$a, VI:$b), (IAND VI:$a, VI:$b))>;
+// Bit 0 as 0 or -1 (VUTargetLowering::lowerSIGN_EXTEND_INREG: the others)
+def : Pat<(sext_inreg VI:$a, i1),
+          (ISUB (i16 VI0), (IAND VI:$a, (IADDIU (i16 VI0), 1)))>;
 
 // There is no multiplier or shifter: a multiplication or left shift by a
 // constant is lowered to additions in VUTargetLowering::lowerMUL.

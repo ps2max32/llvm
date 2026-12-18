@@ -32,6 +32,31 @@ define void @cross_shuffles() {
   ret void
 }
 
+; InstCombine's form of HLSL cross: b.zxy a - b a.zxy is (b x a).yzx, and
+; the shuffle after it puts the fields back.
+define void @cross_rotated() {
+; CHECK-LABEL: cross_rotated:
+; CHECK:       ; %bb.0:
+; CHECK-NEXT:    nop lq.xyzw vf1, 0(vi0)
+; CHECK-NEXT:    nop lq.xyzw vf2, 1(vi0)
+; CHECK-NEXT:    opmula.xyz acc, vf2, vf1 nop
+; CHECK-NEXT:    opmsub.xyz vf1, vf1, vf2 nop
+; CHECK-NEXT:    nop sq.xyz vf1, 3(vi0)
+; CHECK-NEXT:    nop[e] nop
+; CHECK-NEXT:    nop nop
+; CHECK-NEXT:    nop nop
+  %a = call <4 x float> @llvm.vu.lq(i16 0)
+  %b = call <4 x float> @llvm.vu.lq(i16 1)
+  %b2 = shufflevector <4 x float> %b, <4 x float> poison, <4 x i32> <i32 2, i32 0, i32 1, i32 poison>
+  %a2 = shufflevector <4 x float> %a, <4 x float> poison, <4 x i32> <i32 2, i32 0, i32 1, i32 poison>
+  %m1 = fmul <4 x float> %a, %b2
+  %m2 = fmul <4 x float> %a2, %b
+  %t = fsub <4 x float> %m1, %m2
+  %r = shufflevector <4 x float> %t, <4 x float> poison, <4 x i32> <i32 2, i32 0, i32 1, i32 poison>
+  call void @llvm.vu.sq.mask(<4 x float> %r, i16 3, i32 14)
+  ret void
+}
+
 define void @cross_fields() {
 ; CHECK-LABEL: cross_fields:
 ; CHECK:       ; %bb.0:
@@ -98,4 +123,5 @@ define void @not_cross() {
 }
 
 declare <4 x float> @llvm.vu.lq(i16)
+declare void @llvm.vu.sq.mask(<4 x float>, i16, i32)
 declare void @llvm.vu.sq(<4 x float>, i16)

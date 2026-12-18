@@ -100,12 +100,11 @@ VUTargetLowering::VUTargetLowering(const TargetMachine &TM,
   for (unsigned Op :
        {ISD::MULHS, ISD::MULHU, ISD::SDIVREM, ISD::UDIVREM, ISD::SMUL_LOHI,
         ISD::UMUL_LOHI, ISD::ROTL, ISD::ROTR, ISD::CTPOP, ISD::CTLZ, ISD::CTTZ,
-        ISD::BSWAP, ISD::SELECT_CC, ISD::BR_CC, ISD::SIGN_EXTEND_INREG,
-        ISD::BR_JT, ISD::BRIND})
+        ISD::BSWAP, ISD::SELECT_CC, ISD::BR_CC, ISD::BR_JT, ISD::BRIND})
     setOperationAction(Op, MVT::i16, Expand);
-  for (unsigned Op :
-       {ISD::LOAD, ISD::STORE, ISD::MUL, ISD::SHL, ISD::XOR, ISD::SELECT,
-        ISD::SRL, ISD::SRA, ISD::UDIV, ISD::SDIV, ISD::UREM, ISD::SREM})
+  for (unsigned Op : {ISD::LOAD, ISD::STORE, ISD::MUL, ISD::SHL, ISD::SELECT,
+                      ISD::SRL, ISD::SRA, ISD::UDIV, ISD::SDIV, ISD::UREM,
+                      ISD::SREM, ISD::SIGN_EXTEND_INREG})
     setOperationAction(Op, MVT::i16, Custom);
   for (MVT VT : {MVT::i1, MVT::i8})
     for (auto Ext : {ISD::EXTLOAD, ISD::SEXTLOAD, ISD::ZEXTLOAD})
@@ -115,12 +114,26 @@ VUTargetLowering::VUTargetLowering(const TargetMachine &TM,
   for (unsigned Op : {ISD::INTRINSIC_VOID, ISD::INTRINSIC_W_CHAIN})
     setOperationAction(Op, MVT::Other, Custom);
 
-  setTargetDAGCombine(
-      {ISD::FADD, ISD::FSUB, ISD::FMUL, ISD::FMAXNUM, ISD::FMINNUM,
-       ISD::FP_TO_SINT, ISD::INSERT_VECTOR_ELT, ISD::EXTRACT_VECTOR_ELT,
-       ISD::SINT_TO_FP, ISD::UINT_TO_FP, ISD::SELECT, ISD::VSELECT,
-       ISD::BUILD_VECTOR, ISD::FDIV, ISD::INTRINSIC_W_CHAIN,
-       ISD::VECTOR_SHUFFLE, ISD::EXTRACT_SUBVECTOR, ISD::TRUNCATE});
+  setTargetDAGCombine({ISD::FADD,
+                       ISD::FSUB,
+                       ISD::FMUL,
+                       ISD::FMAXNUM,
+                       ISD::FMINNUM,
+                       ISD::FP_TO_SINT,
+                       ISD::INSERT_VECTOR_ELT,
+                       ISD::EXTRACT_VECTOR_ELT,
+                       ISD::SINT_TO_FP,
+                       ISD::UINT_TO_FP,
+                       ISD::SELECT,
+                       ISD::VSELECT,
+                       ISD::BUILD_VECTOR,
+                       ISD::FDIV,
+                       ISD::INTRINSIC_W_CHAIN,
+                       ISD::VECTOR_SHUFFLE,
+                       ISD::EXTRACT_SUBVECTOR,
+                       ISD::TRUNCATE,
+                       ISD::BRCOND,
+                       ISD::SIGN_EXTEND_INREG});
 
   for (unsigned Op : {ISD::GlobalAddress, ISD::ExternalSymbol,
                       ISD::ConstantPool, ISD::JumpTable, ISD::BlockAddress})
@@ -258,6 +271,26 @@ SDValue VUTargetLowering::lowerMUL(SDValue Op, SelectionDAG &DAG) const {
   if (!Sum)
     return Zero;
   return Negate ? DAG.getNode(ISD::SUB, DL, MVT::i16, Zero, Sum) : Sum;
+}
+
+SDValue VUTargetLowering::lowerSIGN_EXTEND_INREG(SDValue Op,
+                                                 SelectionDAG &DAG) const {
+  // The low n bits of x, signed: (x & (2^n - 1)) - 2 (x & 2^(n-1)), with the
+  // integer instructions that the VU has (no shifter, no XOR). One bit is a
+  // pattern, 0 - (x & 1): the combiner would make the node of that again.
+  SDLoc DL(Op);
+  unsigned Bits = cast<VTSDNode>(Op.getOperand(1))->getVT().getSizeInBits();
+  SDValue X = Op.getOperand(0);
+  if (Bits >= 16)
+    return X;
+  if (Bits == 1)
+    return Op;
+  SDValue Low = DAG.getNode(ISD::AND, DL, MVT::i16, X,
+                            DAG.getConstant((1u << Bits) - 1, DL, MVT::i16));
+  SDValue Sign = DAG.getNode(ISD::AND, DL, MVT::i16, X,
+                             DAG.getConstant(1u << (Bits - 1), DL, MVT::i16));
+  return DAG.getNode(ISD::SUB, DL, MVT::i16, Low,
+                     DAG.getNode(ISD::ADD, DL, MVT::i16, Sign, Sign));
 }
 
 SDValue VUTargetLowering::lowerDIV(SDValue Op, SelectionDAG &DAG) const {
@@ -430,6 +463,32 @@ static unsigned getScalarField(SDValue S) {
       isa<ConstantSDNode>(S.getOperand(1)))
     return S.getConstantOperandVal(1);
   return 0;
+}
+
+/// The VU has no NaNs: ordered and unordered comparisons are the same.
+static ISD::CondCode getCCWithoutNaNs(ISD::CondCode CC) {
+  switch (CC) {
+  case ISD::SETOGT:
+  case ISD::SETUGT:
+    return ISD::SETGT;
+  case ISD::SETOLT:
+  case ISD::SETULT:
+    return ISD::SETLT;
+  case ISD::SETOGE:
+  case ISD::SETUGE:
+    return ISD::SETGE;
+  case ISD::SETOLE:
+  case ISD::SETULE:
+    return ISD::SETLE;
+  case ISD::SETOEQ:
+  case ISD::SETUEQ:
+    return ISD::SETEQ;
+  case ISD::SETONE:
+  case ISD::SETUNE:
+    return ISD::SETNE;
+  default:
+    return CC;
+  }
 }
 
 static bool isZeroMask(SDValue V) {
@@ -1005,15 +1064,6 @@ SDValue VUTargetLowering::lowerBRCOND(SDValue Op, SelectionDAG &DAG) const {
                      Op.getOperand(2));
 }
 
-SDValue VUTargetLowering::lowerXOR(SDValue Op, SelectionDAG &DAG) const {
-  // There is no IXOR: a ^ b = (a | b) - (a & b).
-  SDLoc DL(Op);
-  SDValue A = Op.getOperand(0), B = Op.getOperand(1);
-  return DAG.getNode(ISD::SUB, DL, MVT::i16,
-                     DAG.getNode(ISD::OR, DL, MVT::i16, A, B),
-                     DAG.getNode(ISD::AND, DL, MVT::i16, A, B));
-}
-
 SDValue VUTargetLowering::LowerOperation(SDValue Op, SelectionDAG &DAG) const {
   switch (Op.getOpcode()) {
   case ISD::BUILD_VECTOR:
@@ -1037,8 +1087,6 @@ SDValue VUTargetLowering::LowerOperation(SDValue Op, SelectionDAG &DAG) const {
   case ISD::UREM:
   case ISD::SREM:
     return lowerDIV(Op, DAG);
-  case ISD::XOR:
-    return lowerXOR(Op, DAG);
   case ISD::BRCOND:
     return lowerBRCOND(Op, DAG);
   case ISD::FFLOOR:
@@ -1067,6 +1115,8 @@ SDValue VUTargetLowering::LowerOperation(SDValue Op, SelectionDAG &DAG) const {
     return lowerSELECT(Op, DAG);
   case ISD::UINT_TO_FP:
     return lowerUINT_TO_FP(Op, DAG);
+  case ISD::SIGN_EXTEND_INREG:
+    return lowerSIGN_EXTEND_INREG(Op, DAG);
   case ISD::LOAD:
   case ISD::STORE:
     return lowerUnsupported(Op, DAG,
@@ -1708,11 +1758,359 @@ static SDValue getCross(SDValue A, SDValue B, const SDLoc &DL,
   return DAG.getNode(VUISD::CROSS, DL, MVT::v4f32, A, B);
 }
 
+/// The fields of \p Fields (8 = x ... 1 = w) from \p B, the others from \p A:
+/// MOVE, exact for every value.
+static SDValue getIntMerge(SDValue A, SDValue B, unsigned Fields,
+                           const SDLoc &DL, SelectionDAG &DAG) {
+  if (A.isUndef() || Fields == 15)
+    return B;
+  return DAG.getNode(ISD::BITCAST, DL, MVT::v4i32,
+                     DAG.getNode(VUISD::MERGE, DL, MVT::v4f32,
+                                 DAG.getNode(ISD::BITCAST, DL, MVT::v4f32, A),
+                                 DAG.getNode(ISD::BITCAST, DL, MVT::v4f32, B),
+                                 DAG.getTargetConstant(
+                                     Fields | VUISD::MergeBits, DL, MVT::i32)));
+}
+
+/// Returns true if fields of the v4f32 \p V are known to be the bits of
+/// integers. An FMAC operation would make most of them 0.
+static bool isIntVector(SDValue V, unsigned Depth = 0) {
+  switch (V.getOpcode()) {
+  case ISD::BITCAST:
+    return V.getOperand(0).getValueType() == MVT::v4i32;
+  case VUISD::SELECT_BITS:
+    return true;
+  case VUISD::MERGE:
+    return V.getConstantOperandVal(2) & VUISD::MergeBits;
+  case ISD::INSERT_VECTOR_ELT:
+    return Depth < 4 && isIntVector(V.getOperand(0), Depth + 1);
+  case ISD::BUILD_VECTOR:
+    return any_of(V->op_values(), [](SDValue E) {
+      auto *C = dyn_cast<ConstantFPSDNode>(E);
+      return C && (C->getValueAPF().isDenormal() || C->isNaN());
+    });
+  }
+  return false;
+}
+
+/// The integer whose bits the f32 \p V is, asfloat (i), or no value.
+static SDValue getIntBits(SDValue V, const SDLoc &DL, SelectionDAG &DAG) {
+  if (V.getOpcode() == ISD::BITCAST &&
+      V.getOperand(0).getValueType() == MVT::i32)
+    return V.getOperand(0);
+  if (auto *C = dyn_cast<ConstantFPSDNode>(V);
+      C && (C->getValueAPF().isDenormal() || C->isNaN()))
+    return DAG.getConstant(C->getValueAPF().bitcastToAPInt(), DL, MVT::i32);
+  if (V.getOpcode() == ISD::EXTRACT_VECTOR_ELT &&
+      isa<ConstantSDNode>(V.getOperand(1)) && isIntVector(V.getOperand(0)))
+    return DAG.getNode(
+        ISD::EXTRACT_VECTOR_ELT, DL, MVT::i32,
+        DAG.getNode(ISD::BITCAST, DL, MVT::v4i32, V.getOperand(0)),
+        V.getOperand(1));
+  return SDValue();
+}
+
+/// Returns true if the bits of an i32 constant go through an FMAC unchanged,
+/// as a float (LOI, ADDi): 0 and normalized floats. The VU has no denormals,
+/// so the bits of 7 or 65536 would become 0.
+static bool isExactAsFloatBits(const APInt &C) {
+  return C.isZero() || APFloat(APFloat::IEEEsingle(), C).isNormal();
+}
+
+/// A v4i32 of constants; fields without a value are undefined. Returns no
+/// value for a constant that can't be made.
+static SDValue getIntConstants(ArrayRef<std::optional<APInt>> Cs,
+                               const SDLoc &DL, SelectionDAG &DAG) {
+  auto AsFloat = [](const APInt &C) -> std::optional<APFloat> {
+    APFloat F(APFloat::IEEEsingle());
+    if (F.convertFromAPInt(C, /*IsSigned=*/true, APFloat::rmTowardZero) !=
+        APFloat::opOK)
+      return std::nullopt;
+    return F;
+  };
+  // Not a BUILD_VECTOR of floats, whose bitcast would be folded back into
+  // one of integers (before the types are legalized), which would never end;
+  // a SPLAT of a constant and the others inserted, as lowerBUILD_VECTOR makes
+  // them.
+  auto GetFloats = [&](ArrayRef<std::optional<APFloat>> Fs) {
+    const APFloat *First = nullptr;
+    SDValue V = DAG.getUNDEF(MVT::v4f32);
+    for (unsigned I = 0; I != 4; ++I) {
+      if (!Fs[I] || (First && First->bitwiseIsEqual(*Fs[I])))
+        continue;
+      SDValue F = DAG.getConstantFP(*Fs[I], DL, MVT::f32);
+      if (First) {
+        V = DAG.getNode(ISD::INSERT_VECTOR_ELT, DL, MVT::v4f32, V, F,
+                        DAG.getVectorIdxConstant(I, DL));
+        continue;
+      }
+      First = &*Fs[I];
+      V = DAG.getNode(VUISD::SPLAT, DL, MVT::v4f32, F);
+    }
+    return V;
+  };
+
+  SmallVector<std::optional<APFloat>, 4> Bits(4), Values(4);
+  bool AllBits = true, AllValues = true;
+  for (unsigned I = 0; I != 4; ++I) {
+    if (!Cs[I])
+      continue;
+    if (isExactAsFloatBits(*Cs[I]))
+      Bits[I] = APFloat(APFloat::IEEEsingle(), *Cs[I]);
+    Values[I] = AsFloat(*Cs[I]);
+    if (!Bits[I] && !Values[I])
+      return SDValue();
+    AllBits &= Bits[I].has_value();
+    AllValues &= Values[I].has_value();
+  }
+  // FTOI0 of the values is exact.
+  if (!AllBits && AllValues)
+    return DAG.getNode(ISD::FP_TO_SINT, DL, MVT::v4i32, GetFloats(Values));
+  SDValue V = DAG.getNode(ISD::BITCAST, DL, MVT::v4i32, GetFloats(Bits));
+  for (unsigned I = 0; I != 4; ++I) {
+    if (!Cs[I] || Bits[I])
+      continue;
+    if (Cs[I]->isSignedIntN(16)) {
+      V = DAG.getNode(VUISD::INSERT_VI, DL, MVT::v4i32, V,
+                      DAG.getConstant(Cs[I]->trunc(16), DL, MVT::i16),
+                      DAG.getTargetConstant(I, DL, MVT::i32));
+      continue;
+    }
+    SDValue C =
+        DAG.getNode(ISD::FP_TO_SINT, DL, MVT::v4i32,
+                    DAG.getNode(VUISD::SPLAT, DL, MVT::v4f32,
+                                DAG.getConstantFP(*Values[I], DL, MVT::f32)));
+    V = getIntMerge(V, C, 8 >> I, DL, DAG);
+  }
+  return V;
+}
+
+/// A shuffle of two integer vectors: each field moved by MR32 (a rotation of
+/// the fields) to its place and merged by MOVE, both exact for every value.
+static SDValue getIntShuffle(SDValue A, SDValue B, ArrayRef<int> Mask,
+                             const SDLoc &DL, SelectionDAG &DAG) {
+  // The fields of the result that each source gives, for each rotation.
+  unsigned Fields[2][4] = {};
+  for (unsigned I = 0; I != 4; ++I)
+    if (Mask[I] >= 0)
+      Fields[Mask[I] / 4][(Mask[I] - I) & 3] |= 8 >> I;
+  SDValue Src[2] = {A, B}, V;
+  for (unsigned Rot = 0; Rot != 4; ++Rot)
+    for (unsigned S : {0, 1}) {
+      if (Rot)
+        Src[S] = DAG.getNode(VUISD::ROTATE, DL, MVT::v4i32, Src[S]);
+      if (unsigned M = Fields[S][Rot])
+        V = V ? getIntMerge(V, Src[S], M, DL, DAG) : Src[S];
+    }
+  return V ? V : DAG.getUNDEF(MVT::v4i32);
+}
+
+/// \p V with field \p Field replaced by the i32 \p Elt, or no value if that
+/// is not possible. There are no i32 registers, so this is done before the
+/// types are legalized.
+static SDValue getIntInsert(SDValue V, SDValue Elt, unsigned Field,
+                            const SDLoc &DL, SelectionDAG &DAG) {
+  if (Elt.isUndef())
+    return V;
+  // MFIR sign-extends.
+  if ((Elt.getOpcode() == ISD::SIGN_EXTEND ||
+       Elt.getOpcode() == ISD::ANY_EXTEND) &&
+      Elt.getOperand(0).getValueType() == MVT::i16)
+    return DAG.getNode(VUISD::INSERT_VI, DL, MVT::v4i32, V, Elt.getOperand(0),
+                       DAG.getTargetConstant(Field, DL, MVT::i32));
+  if (auto *C = dyn_cast<ConstantSDNode>(Elt)) {
+    APInt Value = C->getAPIntValue().trunc(32);
+    if (Value.isSignedIntN(16))
+      return DAG.getNode(VUISD::INSERT_VI, DL, MVT::v4i32, V,
+                         DAG.getConstant(Value.trunc(16), DL, MVT::i16),
+                         DAG.getTargetConstant(Field, DL, MVT::i32));
+    SmallVector<std::optional<APInt>, 4> Cs(4);
+    Cs[Field] = Value;
+    SDValue Const = getIntConstants(Cs, DL, DAG);
+    return Const ? getIntMerge(V, Const, 8 >> Field, DL, DAG) : SDValue();
+  }
+  // asint (f)
+  if (Elt.getOpcode() == ISD::BITCAST &&
+      Elt.getOperand(0).getValueType() == MVT::f32)
+    return DAG.getNode(ISD::BITCAST, DL, MVT::v4i32,
+                       DAG.getNode(ISD::INSERT_VECTOR_ELT, DL, MVT::v4f32,
+                                   DAG.getNode(ISD::BITCAST, DL, MVT::v4f32, V),
+                                   Elt.getOperand(0),
+                                   DAG.getVectorIdxConstant(Field, DL)));
+  if (Elt.getOpcode() == ISD::EXTRACT_VECTOR_ELT &&
+      Elt.getOperand(0).getValueType() == MVT::v4i32 &&
+      isa<ConstantSDNode>(Elt.getOperand(1)) &&
+      Elt.getConstantOperandVal(1) < 4) {
+    int Mask[4] = {0, 1, 2, 3};
+    Mask[Field] = 4 + Elt.getConstantOperandVal(1);
+    return getIntShuffle(V, Elt.getOperand(0), Mask, DL, DAG);
+  }
+  return SDValue();
+}
+
+/// The status flags of a difference that tell if the comparison \p C of two
+/// floats is true: when any of them is set (\p WhenSet) or when none is. a < b
+/// when b - a is neither zero nor negative. The zero flag is set for -0.0 and
+/// for an underflow too, so values that the mask of a comparison compares
+/// equal are equal here as well. \returns the flags as an i16, or no value.
+static SDValue getFlagTest(SDValue C, bool &WhenSet, const SDLoc &DL,
+                           SelectionDAG &DAG) {
+  bool Invert = false;
+  while (C.getOpcode() == ISD::XOR && C.getValueType() == MVT::i1 &&
+         isOneConstant(C.getOperand(1))) {
+    Invert = !Invert;
+    C = C.getOperand(0);
+  }
+  if (C.getOpcode() != ISD::SETCC || C.getOperand(0).getValueType() != MVT::f32)
+    return SDValue();
+  SDValue A = C.getOperand(0), B = C.getOperand(1);
+  constexpr unsigned ZeroFlag = 1, SignFlag = 2;
+  unsigned Mask = ZeroFlag | SignFlag;
+  switch (getCCWithoutNaNs(cast<CondCodeSDNode>(C.getOperand(2))->get())) {
+  case ISD::SETLT:
+    std::swap(A, B);
+    [[fallthrough]];
+  case ISD::SETGT:
+    WhenSet = false;
+    break;
+  case ISD::SETGE:
+    std::swap(A, B);
+    [[fallthrough]];
+  case ISD::SETLE:
+    WhenSet = true;
+    break;
+  case ISD::SETEQ:
+    Mask = ZeroFlag;
+    WhenSet = true;
+    break;
+  case ISD::SETNE:
+    Mask = ZeroFlag;
+    WhenSet = false;
+    break;
+  default:
+    return SDValue();
+  }
+  WhenSet ^= Invert;
+  // Each operand is a field of a vector, read in its place: vf0 is
+  // (0, 0, 0, 1).
+  SmallVector<SDValue, 5> Ops;
+  for (SDValue S : {A, B}) {
+    SDValue V;
+    unsigned Field = 0;
+    auto *F = dyn_cast<ConstantFPSDNode>(S);
+    if (F && (F->isZero() || F->isExactlyValue(1.0))) {
+      V = DAG.getRegister(VU::VF0, MVT::v4f32);
+      Field = F->isZero() ? 0 : 3;
+    } else if (S.getOpcode() == ISD::EXTRACT_VECTOR_ELT &&
+               S.getOperand(0).getValueType() == MVT::v4f32 &&
+               isa<ConstantSDNode>(S.getOperand(1))) {
+      V = S.getOperand(0);
+      Field = S.getConstantOperandVal(1);
+    } else {
+      V = DAG.getNode(VUISD::VEC, DL, MVT::v4f32, S);
+    }
+    Ops.push_back(V);
+    Ops.push_back(DAG.getTargetConstant(Field, DL, MVT::i32));
+  }
+  Ops.push_back(DAG.getTargetConstant(Mask, DL, MVT::i32));
+  return DAG.getNode(VUISD::FLAG_SUB, DL, MVT::i16, Ops);
+}
+
+/// The floats whose FTOI0 the v4i32 \p V is, or no value.
+static SDValue getConvertedFloats(SDValue V, const SDLoc &DL,
+                                  SelectionDAG &DAG) {
+  if (V.getOpcode() == ISD::FP_TO_SINT &&
+      V.getOperand(0).getValueType() == MVT::v4f32)
+    return V.getOperand(0);
+  if (V.getOpcode() != ISD::BUILD_VECTOR)
+    return SDValue();
+  SmallVector<SDValue, 4> Fs;
+  for (SDValue E : V->op_values()) {
+    if (E.isUndef()) {
+      Fs.push_back(DAG.getUNDEF(MVT::f32));
+      continue;
+    }
+    auto *C = dyn_cast<ConstantSDNode>(E);
+    APFloat F(APFloat::IEEEsingle());
+    if (!C || F.convertFromAPInt(C->getAPIntValue().trunc(32),
+                                 /*IsSigned=*/true,
+                                 APFloat::rmTowardZero) != APFloat::opOK)
+      return SDValue();
+    Fs.push_back(DAG.getConstantFP(F, DL, MVT::f32));
+  }
+  return DAG.getBuildVector(MVT::v4f32, DL, Fs);
+}
+
+/// A select of integers, or of floats that are the bits of integers, before
+/// the types are legalized. The products with a mask would make most of them
+/// 0. Integers that come from floats are selected as those; others by a branch
+/// (SELECT_BITS), for a condition by field one for each.
+static SDValue getIntSelect(SDNode *N, const SDLoc &DL, SelectionDAG &DAG) {
+  EVT VT = N->getValueType(0);
+  SDValue C = N->getOperand(0), X = N->getOperand(1), Y = N->getOperand(2);
+  if (VT == MVT::v4i32) {
+    SDValue FX = getConvertedFloats(X, DL, DAG),
+            FY = getConvertedFloats(Y, DL, DAG);
+    if (FX && FY)
+      return DAG.getNode(
+          ISD::FP_TO_SINT, DL, VT,
+          DAG.getNode(N->getOpcode(), DL, MVT::v4f32, C, FX, FY));
+  }
+  // As v4f32; a scalar in field x.
+  for (SDValue *V : {&X, &Y})
+    *V = VT == MVT::f32 ? DAG.getNode(ISD::INSERT_VECTOR_ELT, DL, MVT::v4f32,
+                                      DAG.getUNDEF(MVT::v4f32), *V,
+                                      DAG.getVectorIdxConstant(0, DL))
+                        : DAG.getNode(ISD::BITCAST, DL, MVT::v4f32, *V);
+  auto Select = [&](SDValue Cond) {
+    bool WhenSet = true;
+    SDValue I = getFlagTest(Cond, WhenSet, DL, DAG);
+    if (!I)
+      I = DAG.getZExtOrTrunc(Cond, DL, MVT::i16);
+    return DAG.getNode(VUISD::SELECT_BITS, DL, MVT::v4f32, I, WhenSet ? X : Y,
+                       WhenSet ? Y : X);
+  };
+  SDValue Res;
+  if (!C.getValueType().isVector()) {
+    Res = Select(C);
+  } else {
+    if (C.getOpcode() != ISD::SETCC ||
+        C.getOperand(0).getValueType() != MVT::v4f32)
+      return SDValue();
+    for (unsigned I = 0; I != 4; ++I) {
+      auto Field = [&](unsigned Op) {
+        return DAG.getNode(ISD::EXTRACT_VECTOR_ELT, DL, MVT::f32,
+                           C.getOperand(Op), DAG.getVectorIdxConstant(I, DL));
+      };
+      SDValue S = Select(DAG.getNode(ISD::SETCC, DL, MVT::i1, Field(0),
+                                     Field(1), C.getOperand(2)));
+      Res = Res ? DAG.getNode(VUISD::MERGE, DL, MVT::v4f32, Res, S,
+                              DAG.getTargetConstant((8 >> I) | VUISD::MergeBits,
+                                                    DL, MVT::i32))
+                : S;
+    }
+  }
+  if (VT == MVT::f32)
+    return DAG.getNode(ISD::EXTRACT_VECTOR_ELT, DL, VT, Res,
+                       DAG.getVectorIdxConstant(0, DL));
+  return DAG.getNode(ISD::BITCAST, DL, VT, Res);
+}
+
 SDValue VUTargetLowering::PerformDAGCombine(SDNode *N,
                                             DAGCombinerInfo &DCI) const {
   SelectionDAG &DAG = DCI.DAG;
   SDLoc DL(N);
   switch (N->getOpcode()) {
+  case ISD::SIGN_EXTEND_INREG:
+    // Made by the combiner after legalization too, from a select of a
+    // truncated bit: c ? k : 0 = (sext_inreg c, i1) & k. Not before: the
+    // combiner makes the node again from the instructions.
+    if (DCI.isAfterLegalizeDAG()) {
+      SDValue R = lowerSIGN_EXTEND_INREG(SDValue(N, 0), DAG);
+      if (R.getNode() != N)
+        return R;
+    }
+    break;
   case ISD::SINT_TO_FP:
   case ISD::UINT_TO_FP: {
     // A comparison result as a float is its mask (true is -1 for a signed
@@ -1751,11 +2149,35 @@ SDValue VUTargetLowering::PerformDAGCombine(SDNode *N,
   case ISD::VSELECT: {
     // Before the types are legalized, for the same reason.
     EVT VT = N->getValueType(0);
+    if (DCI.isBeforeLegalize()) {
+      auto IsInt = [&](SDValue V) {
+        return VT == MVT::v4i32 || (VT == MVT::v4f32 && isIntVector(V)) ||
+               (VT == MVT::f32 && getIntBits(V, DL, DAG));
+      };
+      if (IsInt(N->getOperand(1)) || IsInt(N->getOperand(2))) {
+        if (SDValue V = getIntSelect(N, DL, DAG))
+          return V;
+        return lowerUnsupported(SDValue(N, 0), DAG,
+                                "VU: select of integers by field");
+      }
+    }
     if ((VT == MVT::f32 || VT == MVT::v4f32) &&
         N->getOperand(0).getValueType().getScalarType() == MVT::i1 &&
         getMask(N->getOperand(0), DAG).first)
       return lowerSELECT(SDValue(N, 0), DAG);
     break;
+  }
+  case ISD::BRCOND: {
+    // Before the comparison becomes a mask.
+    bool WhenSet;
+    SDValue Flags = getFlagTest(N->getOperand(1), WhenSet, DL, DAG);
+    if (!Flags)
+      break;
+    SDValue Cond = DAG.getSetCC(DL, N->getOperand(1).getValueType(), Flags,
+                                DAG.getConstant(0, DL, MVT::i16),
+                                WhenSet ? ISD::SETNE : ISD::SETEQ);
+    return DAG.getNode(ISD::BRCOND, DL, MVT::Other, N->getOperand(0), Cond,
+                       N->getOperand(2));
   }
   case ISD::INTRINSIC_W_CHAIN: {
     // A test of the clipping flags right after the CLIP that sets them: one
@@ -1836,51 +2258,50 @@ SDValue VUTargetLowering::PerformDAGCombine(SDNode *N,
                            N->getOperand(3), DAG.getVectorIdxConstant(3, DL));
       }
     }
+    // Fields that are the bits of integers: asfloat (i), or constants (of a
+    // v4i32 that was bitcast) that the VU does not have as floats.
+    if (N->getValueType(0) == MVT::v4f32 && !DCI.isAfterLegalizeDAG()) {
+      bool IsInt = false;
+      SmallVector<std::optional<APInt>, 4> Cs(4);
+      for (unsigned I = 0; I != 4; ++I)
+        if (auto *C = dyn_cast<ConstantFPSDNode>(N->getOperand(I))) {
+          const APFloat &F = C->getValueAPF();
+          Cs[I] = F.bitcastToAPInt();
+          IsInt |= F.isDenormal() || F.isNaN();
+        } else {
+          IsInt |= bool(getIntBits(N->getOperand(I), DL, DAG));
+        }
+      if (!IsInt)
+        break;
+      SDValue V = DAG.getUNDEF(MVT::v4i32);
+      if (any_of(Cs, [](auto &C) { return C.has_value(); }))
+        V = getIntConstants(Cs, DL, DAG);
+      if (!V)
+        return lowerUnsupported(SDValue(N, 0), DAG, "VU: integer vector");
+      V = DAG.getNode(ISD::BITCAST, DL, MVT::v4f32, V);
+      for (unsigned I = 0; I != 4; ++I)
+        if (SDValue E = N->getOperand(I); !Cs[I] && !E.isUndef())
+          V = DAG.getNode(ISD::INSERT_VECTOR_ELT, DL, MVT::v4f32, V, E,
+                          DAG.getVectorIdxConstant(I, DL));
+      return V;
+    }
     // An integer vector, before i32 is legalized (there are no i32
     // registers): constants are the bits of float constants, and 16-bit
     // integers are inserted with MFIR.
     if (N->getValueType(0) != MVT::v4i32 || DCI.isAfterLegalizeDAG())
       break;
-    bool AnyNarrow = false;
-    SmallVector<SDValue, 4> Fs(4);
-    SDValue First;
-    for (unsigned I = 0; I != 4; ++I) {
-      SDValue E = N->getOperand(I);
-      if (E.isUndef())
-        continue;
-      if (auto *C = dyn_cast<ConstantSDNode>(E)) {
-        Fs[I] = DAG.getConstantFP(
-            APFloat(APFloat::IEEEsingle(), C->getAPIntValue().trunc(32)), DL,
-            MVT::f32);
-        if (!First)
-          First = Fs[I];
-        continue;
-      }
-      if ((E.getOpcode() != ISD::SIGN_EXTEND &&
-           E.getOpcode() != ISD::ANY_EXTEND) ||
-          E.getOperand(0).getValueType() != MVT::i16)
-        return SDValue();
-      AnyNarrow = true;
-    }
-    // The constant fields: not a BUILD_VECTOR of floats, whose bitcast would
-    // be folded back into this one (before the types are legalized), which
-    // would never end; a SPLAT of a constant and the others inserted, as
-    // lowerBUILD_VECTOR makes them.
-    SDValue V = DAG.getUNDEF(MVT::v4i32);
-    if (First) {
-      SDValue F = DAG.getNode(VUISD::SPLAT, DL, MVT::v4f32, First);
-      for (unsigned I = 0; I != 4; ++I)
-        if (Fs[I] && Fs[I] != First)
-          F = DAG.getNode(ISD::INSERT_VECTOR_ELT, DL, MVT::v4f32, F, Fs[I],
-                          DAG.getVectorIdxConstant(I, DL));
-      V = DAG.getNode(ISD::BITCAST, DL, MVT::v4i32, F);
-    }
-    if (!AnyNarrow)
-      return V;
+    SmallVector<std::optional<APInt>, 4> Cs(4);
     for (unsigned I = 0; I != 4; ++I)
-      if (SDValue E = N->getOperand(I); !E.isUndef() && !Fs[I])
-        V = DAG.getNode(VUISD::INSERT_VI, DL, MVT::v4i32, V, E.getOperand(0),
-                        DAG.getTargetConstant(I, DL, MVT::i32));
+      if (auto *C = dyn_cast<ConstantSDNode>(N->getOperand(I)))
+        Cs[I] = C->getAPIntValue().trunc(32);
+    SDValue V = DAG.getUNDEF(MVT::v4i32);
+    if (any_of(Cs, [](auto &C) { return C.has_value(); }))
+      V = getIntConstants(Cs, DL, DAG);
+    for (unsigned I = 0; I != 4 && V; ++I)
+      if (!Cs[I])
+        V = getIntInsert(V, N->getOperand(I), I, DL, DAG);
+    if (!V)
+      return lowerUnsupported(SDValue(N, 0), DAG, "VU: integer vector");
     return V;
   }
   case ISD::EXTRACT_SUBVECTOR: {
@@ -1901,44 +2322,60 @@ SDValue VUTargetLowering::PerformDAGCombine(SDNode *N,
     return Part.getOperand(0);
   }
   case ISD::VECTOR_SHUFFLE: {
-    // An integer vector whose fields stay in place, each from one of the two
-    // vectors: MOVE of the fields of the second, exact for every value. The
-    // expansion would extract i32 elements, which are not legal. This is done
-    // before the types are legalized.
-    if (N->getValueType(0) != MVT::v4i32 || DCI.isAfterLegalizeDAG())
-      break;
-    ArrayRef<int> Mask = cast<ShuffleVectorSDNode>(N)->getMask();
-    unsigned FromB = 0;
-    for (unsigned I = 0; I != 4; ++I) {
-      if (Mask[I] < 0 || Mask[I] == (int)I)
-        continue;
-      if (Mask[I] != (int)I + 4)
-        return SDValue();
-      FromB |= 8 >> I;
+    // Of integers, or of floats that are the bits of integers. The expansion
+    // would extract i32 elements, which are not legal, or move the fields
+    // through an FMAC. This is done before the types are legalized.
+    EVT VT = N->getValueType(0);
+    SDValue A = N->getOperand(0), B = N->getOperand(1);
+    // A shuffle of a shuffle of one vector is one shuffle, or none: the
+    // rotation after a cross product (FSUB above) and the one that puts its
+    // fields back.
+    if (auto *Inner = dyn_cast<ShuffleVectorSDNode>(A);
+        Inner && B.isUndef() && Inner->getOperand(1).isUndef() &&
+        Inner->getOperand(0).getValueType() == VT) {
+      SmallVector<int, 4> Mask;
+      bool Identity = true;
+      for (int M : cast<ShuffleVectorSDNode>(N)->getMask()) {
+        int E = M < 0 ? -1 : Inner->getMaskElt(M);
+        Identity &= E < 0 || E == (int)Mask.size();
+        Mask.push_back(E);
+      }
+      if (Identity)
+        return Inner->getOperand(0);
     }
-    if (!FromB)
-      return N->getOperand(0);
-    if (FromB == 15)
-      return N->getOperand(1);
-    SDValue A = DAG.getNode(ISD::BITCAST, DL, MVT::v4f32, N->getOperand(0));
-    SDValue B = DAG.getNode(ISD::BITCAST, DL, MVT::v4f32, N->getOperand(1));
-    return DAG.getNode(ISD::BITCAST, DL, MVT::v4i32,
-                       DAG.getNode(VUISD::MERGE, DL, MVT::v4f32, A, B,
-                                   DAG.getTargetConstant(FromB, DL, MVT::i32)));
-  }
-  case ISD::INSERT_VECTOR_ELT: {
-    // A 16-bit integer inserted into an integer vector: MFIR sign-extends.
-    // This is done before the i32 element is legalized.
-    SDValue Elt = N->getOperand(1);
-    auto *Idx = dyn_cast<ConstantSDNode>(N->getOperand(2));
-    if (N->getValueType(0) != MVT::v4i32 || !Idx || Idx->getZExtValue() > 3 ||
-        (Elt.getOpcode() != ISD::SIGN_EXTEND &&
-         Elt.getOpcode() != ISD::ANY_EXTEND) ||
-        Elt.getOperand(0).getValueType() != MVT::i16)
+    if (DCI.isAfterLegalizeDAG() ||
+        (VT != MVT::v4i32 &&
+         (VT != MVT::v4f32 || (!isIntVector(A) && !isIntVector(B)))))
       break;
     return DAG.getNode(
-        VUISD::INSERT_VI, DL, MVT::v4i32, N->getOperand(0), Elt.getOperand(0),
-        DAG.getTargetConstant(Idx->getZExtValue(), DL, MVT::i32));
+        ISD::BITCAST, DL, VT,
+        getIntShuffle(DAG.getNode(ISD::BITCAST, DL, MVT::v4i32, A),
+                      DAG.getNode(ISD::BITCAST, DL, MVT::v4i32, B),
+                      cast<ShuffleVectorSDNode>(N)->getMask(), DL, DAG));
+  }
+  case ISD::INSERT_VECTOR_ELT: {
+    auto *Idx = dyn_cast<ConstantSDNode>(N->getOperand(2));
+    if (!Idx || Idx->getZExtValue() > 3 || DCI.isAfterLegalizeDAG())
+      break;
+    if (N->getValueType(0) == MVT::v4f32) {
+      // The bits of an integer, as in a BUILD_VECTOR.
+      SDValue E = getIntBits(N->getOperand(1), DL, DAG);
+      if (!E)
+        break;
+      SDValue V = getIntInsert(
+          DAG.getNode(ISD::BITCAST, DL, MVT::v4i32, N->getOperand(0)), E,
+          Idx->getZExtValue(), DL, DAG);
+      if (!V)
+        break;
+      return DAG.getNode(ISD::BITCAST, DL, MVT::v4f32, V);
+    }
+    if (N->getValueType(0) != MVT::v4i32)
+      break;
+    if (SDValue V = getIntInsert(N->getOperand(0), N->getOperand(1),
+                                 Idx->getZExtValue(), DL, DAG))
+      return V;
+    return lowerUnsupported(SDValue(N, 0), DAG,
+                            "VU: 32-bit integer in a vector");
   }
   case ISD::TRUNCATE: {
     // The low 16 bits of a field of an integer vector: MTIR. This is done
@@ -2021,7 +2458,7 @@ SDValue VUTargetLowering::PerformDAGCombine(SDNode *N,
                       N->user_begin()->getConstantOperandVal(2) == 3) ||
                      all_of(N->op_values(), [](SDValue M) {
                        return M.getOpcode() == ISD::FMUL &&
-                              all_of(M->op_values(), [](SDValue S) {
+                              any_of(M->op_values(), [](SDValue S) {
                                 auto *SV = dyn_cast<ShuffleVectorSDNode>(S);
                                 return SV && SV->getMaskElt(3) < 0;
                               });
@@ -2029,6 +2466,13 @@ SDValue VUTargetLowering::PerformDAGCombine(SDNode *N,
       if (WUnused && matchCrossLane(D, 0, 0, A, B) &&
           matchCrossLane(D, 1, 1, A, B) && matchCrossLane(D, 2, 2, A, B))
         return getCross(A, B, DL, DAG);
+      // The fields rotated, as InstCombine leaves HLSL cross: a b.zxy -
+      // a.zxy b is (a x b).yzx, and a shuffle after it puts them back.
+      A = B = SDValue();
+      if (WUnused && matchCrossLane(D, 0, 1, A, B) &&
+          matchCrossLane(D, 1, 2, A, B) && matchCrossLane(D, 2, 0, A, B))
+        return DAG.getVectorShuffle(MVT::v4f32, DL, getCross(A, B, DL, DAG),
+                                    DAG.getUNDEF(MVT::v4f32), {1, 2, 0, -1});
     }
     if (SDValue R = combineBroadcastPair(N, DAG))
       return R;
@@ -2086,4 +2530,39 @@ SDValue VUTargetLowering::LowerCall(CallLoweringInfo &CLI,
   for (const ISD::InputArg &In : CLI.Ins)
     InVals.push_back(DAG.getUNDEF(In.VT));
   return CLI.Chain;
+}
+
+MachineBasicBlock *
+VUTargetLowering::EmitInstrWithCustomInserter(MachineInstr &MI,
+                                              MachineBasicBlock *BB) const {
+  assert(MI.getOpcode() == VU::SELECT_BITS && "unexpected pseudo");
+  // d = c != 0 ? x : y:
+  //   BB:    IBNE c, vi0, Sink
+  //   False: (falls through)
+  //   Sink:  d = PHI [x, BB], [y, False]
+  const TargetInstrInfo &TII = *Subtarget.getInstrInfo();
+  DebugLoc DL = MI.getDebugLoc();
+  MachineFunction *MF = BB->getParent();
+  auto At = std::next(BB->getIterator());
+  MachineBasicBlock *False = MF->CreateMachineBasicBlock(BB->getBasicBlock());
+  MachineBasicBlock *Sink = MF->CreateMachineBasicBlock(BB->getBasicBlock());
+  MF->insert(At, False);
+  MF->insert(At, Sink);
+  Sink->splice(Sink->begin(), BB, std::next(MI.getIterator()), BB->end());
+  Sink->transferSuccessorsAndUpdatePHIs(BB);
+  BB->addSuccessor(False);
+  BB->addSuccessor(Sink);
+  False->addSuccessor(Sink);
+  BuildMI(BB, DL, TII.get(VU::IBNE))
+      .add(MI.getOperand(1))
+      .addReg(VU::VI0)
+      .addMBB(Sink);
+  BuildMI(*Sink, Sink->begin(), DL, TII.get(TargetOpcode::PHI),
+          MI.getOperand(0).getReg())
+      .addReg(MI.getOperand(2).getReg())
+      .addMBB(BB)
+      .addReg(MI.getOperand(3).getReg())
+      .addMBB(False);
+  MI.eraseFromParent();
+  return Sink;
 }

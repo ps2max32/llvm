@@ -24,18 +24,22 @@
 //    and GIF_XYZF2_B for two of one register) become the GIF registers, in
 //    the order of their locations;
 //  * the one structured buffer of a compute program becomes its items,
-//    GetDimensions the item count and SV_DispatchThreadID the item index;
+//    GetDimensions the item count and SV_DispatchThreadID the item index; in
+//    register space 1 (vu.hlsli's VU_MEMORY) it is VU data memory itself,
+//    from quadword 0, and the program has no items;
 //  * static variables (10) that are written keep their value from item to
 //    item (as in C), others are constants;
 //  * the llvm.spv.* intrinsics become generic IR, llvm.matrix.multiply sums
 //    of products, and the convergence tokens go away;
 //  * calls to the functions that vu.hlsli declares without a body,
-//    vu::__<name>, become the VU intrinsics llvm.vu.<name> (clip, fcand).
+//    vu::__<name>, become the VU intrinsics llvm.vu.<name> (clip, fcand,
+//    fcor, fcget; in a compute program xtop, xitop, xgkick and yield).
 //
 //===----------------------------------------------------------------------===//
 
 #include "VU.h"
 #include "llvm/ADT/StringExtras.h"
+#include "llvm/ADT/StringSwitch.h"
 #include "llvm/Analysis/VectorUtils.h"
 #include "llvm/IR/DiagnosticInfo.h"
 #include "llvm/IR/IRBuilder.h"
@@ -418,6 +422,7 @@ void Adapter::lowerStatics() {
 void Adapter::lowerResources() {
   GlobalVariable *Items = nullptr;
   Type *ItemsTy = nullptr;
+  bool Memory = false;
   for (Function &F : M)
     for (Instruction &I : make_early_inc_range(instructions(F))) {
       auto *II = dyn_cast<IntrinsicInst>(&I);
@@ -445,8 +450,18 @@ void Adapter::lowerResources() {
           error("a compute program has one structured buffer");
           break;
         }
+        // VU data memory itself (vu.hlsli's VU_MEMORY): register space 1.
+        bool IsMemory =
+            II->getIntrinsicID() == Intrinsic::spv_resource_handlefrombinding &&
+            isa<ConstantInt>(II->getArgOperand(0)) &&
+            cast<ConstantInt>(II->getArgOperand(0))->isOne();
+        if (Items && IsMemory != Memory) {
+          error("a compute program has items or VU_MEMORY, not both");
+          break;
+        }
         if (!Items) {
           ItemsTy = T;
+          Memory = IsMemory;
           std::string Name = "items";
           if (auto *Str = dyn_cast<GlobalVariable>(
                   II->getArgOperand(II->arg_size() - 1)->stripPointerCasts()))
@@ -457,6 +472,8 @@ void Adapter::lowerResources() {
           Items = new GlobalVariable(M, T, false, GlobalValue::ExternalLinkage,
                                      nullptr, Name, nullptr,
                                      GlobalValue::NotThreadLocal, VUAS::Items);
+          if (Memory)
+            Items->setMetadata("vu.memory", MDNode::get(Ctx, {}));
         }
         // Users of the handle refer to the items.
         II->replaceAllUsesWith(PoisonValue::get(II->getType()));
@@ -725,6 +742,18 @@ static StringRef getVUFunction(const Function &F) {
   return N.consume_front("__") ? N : "";
 }
 
+/// The functions of a compute program that does its own buffers and packets.
+static Intrinsic::ID getControlIntrinsic(StringRef Name, unsigned NumArgs) {
+  Intrinsic::ID ID = StringSwitch<Intrinsic::ID>(Name)
+                         .Case("xtop", Intrinsic::vu_xtop)
+                         .Case("xitop", Intrinsic::vu_xitop)
+                         .Case("xgkick", Intrinsic::vu_xgkick)
+                         .Case("yield", Intrinsic::vu_yield)
+                         .Default(Intrinsic::not_intrinsic);
+  return NumArgs == (ID == Intrinsic::vu_xgkick) ? ID
+                                                 : Intrinsic::not_intrinsic;
+}
+
 void Adapter::lowerVUFunctions() {
   if (none_of(M, [](const Function &F) {
         return !getVUFunction(F).empty() && !F.use_empty();
@@ -796,6 +825,44 @@ void Adapter::lowerVUFunctions() {
               B.CreateIntrinsic(B.getInt16Ty(), Intrinsic::vu_fcand,
                                 {B.getInt32(Mask->getZExtValue())}),
               CI->getType());
+        }
+      } else if (Name == "fcor" && CI->arg_size() == 1) {
+        // vu::clipped_all(mask): FCOR is 1 when the flags and its mask
+        // together have every bit set.
+        auto *Mask = dyn_cast<ConstantInt>(CI->getArgOperand(0));
+        if (!Mask || !isUInt<24>(Mask->getZExtValue())) {
+          error("vu::clipped_all: the mask is a 24-bit constant");
+          R = PoisonValue::get(CI->getType());
+        } else {
+          R = B.CreateZExt(
+              B.CreateIntrinsic(B.getInt16Ty(), Intrinsic::vu_fcor,
+                                {B.getInt32(~Mask->getZExtValue() & 0xFFFFFF)}),
+              CI->getType());
+        }
+      } else if (Name == "fcget" && CI->arg_size() == 0) {
+        R = B.CreateZExt(
+            B.CreateIntrinsic(B.getInt16Ty(), Intrinsic::vu_fcget, {}),
+            CI->getType());
+      } else if (Intrinsic::ID ID = getControlIntrinsic(Name, CI->arg_size())) {
+        if (Vertex) {
+          error("vu::" + Name +
+                ": a vertex program's buffers and GIF packets " +
+                "are made by the compiler");
+          R = CI->getType()->isVoidTy() ? nullptr
+                                        : PoisonValue::get(CI->getType());
+        } else if (ID != Intrinsic::vu_xitop && !CPU.empty() && CPU != "vu1") {
+          error("vu::" + Name + " is for VU1");
+          R = CI->getType()->isVoidTy() ? nullptr
+                                        : PoisonValue::get(CI->getType());
+        } else if (ID == Intrinsic::vu_xgkick) {
+          B.CreateIntrinsic(
+              ID, {},
+              {B.CreateZExtOrTrunc(CI->getArgOperand(0), B.getInt16Ty())});
+        } else if (ID == Intrinsic::vu_yield) {
+          B.CreateIntrinsic(ID, ArrayRef<Type *>(), ArrayRef<Value *>());
+        } else {
+          R = B.CreateZExt(B.CreateIntrinsic(B.getInt16Ty(), ID, {}),
+                           CI->getType());
         }
       } else {
         error("unknown VU function vu::__" + Name);

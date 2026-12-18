@@ -28,6 +28,9 @@ class VUInst<dag outs, dag ins, string asmstr> : Instruction {
   // Which half of the micro instruction word this instruction occupies.
   bit IsLower = 0;
   let TSFlags{0} = IsLower;
+  // An FMAC operation, which sets the MAC and status flags.
+  bit SetsFlags = 0;
+  let TSFlags{1} = SetsFlags;
 }
 
 //===----------------------------------------------------------------------===//

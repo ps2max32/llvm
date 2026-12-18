@@ -35,10 +35,15 @@ namespace VU {
 
 /// TSFlags: set for instructions that go in the lower half of a micro
 /// instruction word.
-enum { TSF_IsLower = 1 << 0 };
+enum { TSF_IsLower = 1 << 0, TSF_SetsFlags = 1 << 1 };
 
 inline bool isLowerInstr(const MCInstrDesc &Desc) {
   return Desc.TSFlags & TSF_IsLower;
+}
+
+/// An FMAC operation, which sets the MAC and status flags.
+inline bool setsFlags(const MCInstrDesc &Desc) {
+  return Desc.TSFlags & TSF_SetsFlags;
 }
 
 /// Operands of a BUNDLE (one 64-bit micro instruction word).

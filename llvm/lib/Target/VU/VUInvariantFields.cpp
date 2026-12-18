@@ -127,7 +127,7 @@ bool VUInvariantFields::fold(MachineInstr &Merge) {
   Register D = Merge.getOperand(0).getReg();
   Register Src = Merge.getOperand(1).getReg();
   Register S = Merge.getOperand(2).getReg();
-  unsigned M = Merge.getOperand(3).getImm();
+  unsigned M = Merge.getOperand(3).getImm() & 0xF;
   // The value from outside of the loop, and the one computed in it with the
   // fields it gives.
   auto Outside = [&](Register R) {
@@ -193,7 +193,7 @@ bool VUInvariantFields::foldLoad(MachineInstr &Merge) {
   Register D = Merge.getOperand(0).getReg();
   MachineInstr *New =
       BuildMI(MBB, Merge, Merge.getDebugLoc(), TII->get(VU::LQ), D)
-          .addImm(Merge.getOperand(3).getImm())
+          .addImm(Merge.getOperand(3).getImm() & 0xF)
           .add(Load->getOperand(2))
           .add(Load->getOperand(3))
           .addReg(Merge.getOperand(1).getReg(), RegState::Implicit)

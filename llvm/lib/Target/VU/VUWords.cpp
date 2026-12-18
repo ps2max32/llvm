@@ -8,6 +8,7 @@
 
 #include "VUWords.h"
 #include "MCTargetDesc/VUMCTargetDesc.h"
+#include "VUInstrInfo.h"
 #include "llvm/ADT/DenseMap.h"
 #include "llvm/CodeGen/MachineInstrBuilder.h"
 #include "llvm/CodeGen/MachineInstrBundle.h"
@@ -63,7 +64,8 @@ int VU::getLoopCycles(ArrayRef<Word> Words, const TargetInstrInfo &TII,
       for (MachineInstr *MI : {W.Upper, W.Lower})
         if (MI)
           for (const MachineOperand &MO : MI->all_defs())
-            LastDef[MO.getReg()] = {MI, Cycle};
+            if (!VUInstrInfo::isUntestedFlags(MO))
+              LastDef[MO.getReg()] = {MI, Cycle};
     }
   }
   llvm_unreachable("returns in the third iteration");

@@ -124,7 +124,7 @@ class EntryLowering {
   void replaceGlobal(GlobalVariable *GV, Value *Ptr);
   void dropIgnoredFields(const Slot &S);
   void hoistToEntry(BasicBlock *Entry);
-  void addAliasScopes(ArrayRef<Value *> In, ArrayRef<Value *> Out);
+  void addAliasScopes(ArrayRef<Instruction *> In, ArrayRef<Instruction *> Out);
   void buildGather(IRBuilder<> &B, Value *Top, Value *Out, Value *NQ, int Adc,
                    uint64_t TabAt, uint64_t IdxAt, unsigned NOut);
 
@@ -406,20 +406,23 @@ void EntryLowering::hoistToEntry(BasicBlock *Entry) {
     LI->setMetadata("vu.uniform.load", nullptr);
 }
 
-/// Every load and store through \p Ptr, also through address arithmetic on
-/// it.
-static void forEachAccess(Value *Ptr, function_ref<void(Instruction *)> Fn) {
-  SmallVector<Value *, 8> Work{Ptr};
+/// Adds every load and store in \p F through the global \p GV, also through
+/// address arithmetic on it, to \p Accesses. Before the global is replaced by
+/// its address, which can be a constant: the users of null are not known.
+static void collectAccesses(GlobalVariable *GV, const Function &F,
+                            SmallVectorImpl<Instruction *> &Accesses) {
+  SmallVector<Value *, 8> Work{GV};
   SmallPtrSet<Value *, 16> Seen;
   while (!Work.empty()) {
     Value *V = Work.pop_back_val();
     if (!Seen.insert(V).second)
       continue;
     for (User *U : V->users()) {
-      if (isa<LoadInst, StoreInst>(U))
-        Fn(cast<Instruction>(U));
-      else if (isa<GetElementPtrInst, BitCastInst, AddrSpaceCastInst>(U))
+      if (isa<GetElementPtrInst, BitCastInst, AddrSpaceCastInst>(U))
         Work.push_back(U);
+      else if (auto *I = dyn_cast<Instruction>(U);
+               I && I->getFunction() == &F && isa<LoadInst, StoreInst>(I))
+        Accesses.push_back(I);
     }
   }
 }
@@ -428,8 +431,8 @@ static void forEachAccess(Value *Ptr, function_ref<void(Instruction *)> Fn) {
 /// scopes tell the pipeliner that the loads of the next vertex can pass the
 /// stores of this one. The items of a compute program are \p Out, read and
 /// written: only the loads of the uniforms pass their stores.
-void EntryLowering::addAliasScopes(ArrayRef<Value *> In,
-                                   ArrayRef<Value *> Out) {
+void EntryLowering::addAliasScopes(ArrayRef<Instruction *> In,
+                                   ArrayRef<Instruction *> Out) {
   MDBuilder MDB(Ctx);
   MDNode *Domain = MDB.createAnonymousAliasScopeDomain(F.getName());
   MDNode *InScope = MDB.createAnonymousAliasScope(Domain, "in");
@@ -444,10 +447,10 @@ void EntryLowering::addAliasScopes(ArrayRef<Value *> In,
         LLVMContext::MD_noalias,
         MDNode::concatenate(I->getMetadata(LLVMContext::MD_noalias), NoAlias));
   };
-  for (Value *P : In)
-    forEachAccess(P, [&](Instruction *I) { Tag(I, InList, OutList); });
-  for (Value *P : Out)
-    forEachAccess(P, [&](Instruction *I) { Tag(I, OutList, InList); });
+  for (Instruction *I : In)
+    Tag(I, InList, OutList);
+  for (Instruction *I : Out)
+    Tag(I, OutList, InList);
 }
 
 /// The gather of an indexed vertex program, after the loop over its vertices
@@ -607,6 +610,11 @@ bool EntryLowering::run(std::string &Header) {
 
   if (Vertex && Items)
     error("a vertex program has inputs, not items");
+  // The items are VU data memory itself, from quadword 0: the program has no
+  // items in the sense of this pass, and does its own buffers.
+  bool Memory = Items && Items->getMetadata("vu.memory");
+  if (Memory && (!IndexCalls.empty() || !CountCalls.empty()))
+    error("a program over VU memory has no items: no item index or count");
   if (!Vertex && (!Inputs.empty() || !Outputs.empty()))
     error("a compute program has items, not inputs and outputs");
   if (Vertex && Inputs.empty())
@@ -622,6 +630,9 @@ bool EntryLowering::run(std::string &Header) {
     if (Size % 16)
       error("an item is a whole number of quadwords");
     ItemQW = Size / 16;
+    if (Memory && ItemQW != 1)
+      error("VU memory is addressed in quadwords: its element is a float4 or "
+            "an int4");
   }
   if (Failed)
     return true;
@@ -659,8 +670,8 @@ bool EntryLowering::run(std::string &Header) {
     }
   }
 
-  Value *Top = nullptr, *Count, *Out = nullptr, *Tag = nullptr, *TagX = nullptr,
-        *NQ = nullptr, *UniBase = nullptr, *CtxP = nullptr;
+  Value *Top = nullptr, *Count = nullptr, *Out = nullptr, *Tag = nullptr,
+        *TagX = nullptr, *NQ = nullptr, *UniBase = nullptr, *CtxP = nullptr;
   // The batch's index counts and the context's GIF tag (vertex programs).
   std::function<void(IRBuilder<> &)> LoadHead;
   uint64_t BufQW = 0, MaxN = 0, Align = 1, InAt = 0, OutAt = 0;
@@ -790,33 +801,33 @@ bool EntryLowering::run(std::string &Header) {
       LoadHead(B);
     Out = Indexed ? static_cast<Value *>(B.getInt16(OutAt))
                   : B.CreateAdd(Top, B.getInt16(OutAt), "out");
-  } else {
+  } else if (!Memory) {
     Count = B.CreateIntrinsic(Intrinsic::vu_ilw, {},
                               {B.getInt16(0), B.getInt32(0)}, nullptr, "n");
   }
 
-  // Uniforms after the GIF tag of the context, or from quadword 1 of memory.
+  // Uniforms after the GIF tag of the context, or from quadword 1 of memory,
+  // after the item count (0 without one).
+  uint64_t UniAt = Vertex || Memory ? 0 : 1;
   if (!UniBase)
-    UniBase = B.getInt16(1);
-  SmallVector<Value *, 8> InPtrs, OutPtrs;
+    UniBase = B.getInt16(UniAt);
+  SmallVector<Instruction *, 16> InAccesses, OutAccesses;
   for (const Slot &S : Uniforms) {
-    Value *Ptr = qwPointer(B, S.GV, UniBase, S.Offset);
-    replaceGlobal(S.GV, Ptr);
-    InPtrs.push_back(Ptr);
-    forEachAccess(Ptr, [&](Instruction *I) {
-      if (isa<LoadInst>(I))
-        I->setMetadata("vu.uniform.load", MDNode::get(Ctx, {}));
-      else
-        error("uniform " + S.GV->getName() + " is written");
-    });
+    collectAccesses(S.GV, F, InAccesses);
+    if (any_of(InAccesses, [](Instruction *I) { return isa<StoreInst>(I); })) {
+      error("uniform " + S.GV->getName() + " is written");
+      return true;
+    }
+    replaceGlobal(S.GV, qwPointer(B, S.GV, UniBase, S.Offset));
   }
-  uint64_t DataQW = 1 + UniQW;
+  for (Instruction *I : InAccesses)
+    I->setMetadata("vu.uniform.load", MDNode::get(Ctx, {}));
+  uint64_t DataQW = UniAt + UniQW;
   if (Items) {
-    Value *ItemsPtr = qwPointer(B, Items, B.getInt16(DataQW));
-    replaceGlobal(Items, ItemsPtr);
     // A compute program reads and writes its items, and only reads the
     // uniforms (addAliasScopes).
-    OutPtrs.push_back(ItemsPtr);
+    collectAccesses(Items, F, OutAccesses);
+    replaceGlobal(Items, qwPointer(B, Items, B.getInt16(Memory ? 0 : DataQW)));
   }
   for (IntrinsicInst *II : CountCalls) {
     II->replaceAllUsesWith(Count);
@@ -854,15 +865,15 @@ bool EntryLowering::run(std::string &Header) {
         B.CreateStore(GV->getInitializer(), AI);
     if (Vertex) {
       for (auto [K, S] : enumerate(Inputs)) {
-        Value *Ptr = qwPointer(B, S.GV, B.CreateAdd(PIn, B.getInt16(K)));
-        replaceGlobal(S.GV, Ptr);
-        InPtrs.push_back(Ptr);
+        collectAccesses(S.GV, F, InAccesses);
+        replaceGlobal(S.GV,
+                      qwPointer(B, S.GV, B.CreateAdd(PIn, B.getInt16(K))));
       }
       for (auto [K, S] : enumerate(Outputs)) {
         dropIgnoredFields(S);
-        Value *Ptr = qwPointer(B, S.GV, B.CreateAdd(POut, B.getInt16(K)));
-        replaceGlobal(S.GV, Ptr);
-        OutPtrs.push_back(Ptr);
+        collectAccesses(S.GV, F, OutAccesses);
+        replaceGlobal(S.GV,
+                      qwPointer(B, S.GV, B.CreateAdd(POut, B.getInt16(K))));
       }
     }
     B.CreateBr(Body);
@@ -929,8 +940,8 @@ bool EntryLowering::run(std::string &Header) {
     B.CreateBr(Body);
   }
 
-  if (!OutPtrs.empty())
-    addAliasScopes(InPtrs, OutPtrs);
+  if (!OutAccesses.empty())
+    addAliasScopes(InAccesses, OutAccesses);
   hoistToEntry(Entry);
   // The GIF tag in front of the outputs, at the start of each batch.
   if (Tag && !Indexed) {
@@ -951,7 +962,7 @@ bool EntryLowering::run(std::string &Header) {
     << ": VU data memory layout, in quadwords */\n";
   for (const Slot &S : Uniforms) {
     H << "#define " << P << upper(S.GV->getName()) << " "
-      << (Vertex ? 0 : 1) + S.Offset / 16;
+      << UniAt + S.Offset / 16;
     if (S.Offset % 16)
       H << "  /* field " << "xyzw"[S.Offset % 16 / 4] << " */";
     H << "\n";
@@ -1014,6 +1025,9 @@ bool EntryLowering::run(std::string &Header) {
          "values from ROW) */\n";
     H << "#define " << P << "ROW {" << Row[0] << ", " << Row[1] << ", "
       << Row[2] << ", " << Row[3] << "}  /* ROW of the masked UNPACKs */\n";
+  } else if (Memory) {
+    H << "#define " << P << "DATA_AT " << DataQW
+      << "  /* free data memory, after the uniforms */\n";
   } else {
     H << "#define " << P << "N 0  /* the item count, field x */\n";
     if (Items)

@@ -26,19 +26,20 @@ define void @table() {
   ret void
 }
 
-; scalar fields, a float3 store, and a field of a struct
+; scalar fields, a float3 store, and a field of a struct; a field stored in
+; another field is moved by MR32, exact for every value
 define void @fields() {
 ; CHECK-LABEL: fields:
 ; CHECK:       ; %bb.0:
 ; CHECK-NEXT:    nop lq.xyzw vf1, 4(vi0)
 ; CHECK-NEXT:    nop lq.xyzw vf2, 6(vi0)
-; CHECK-NEXT:    addz.xyz vf1, vf0, vf1z nop
+; CHECK-NEXT:    nop mr32.xyzw vf1, vf1
 ; CHECK-NEXT:    add.xyzw vf2, vf2, vf2 nop
-; CHECK-NEXT:    nop mr32.w vf1, vf1
+; CHECK-NEXT:    nop mr32.xyzw vf1, vf1
 ; CHECK-NEXT:    nop sq.xyz vf2, 8(vi0)
+; CHECK-NEXT:    nop mr32.xyzw vf1, vf1
 ; CHECK-NEXT:    nop sq.w vf1, 8(vi0)
 ; CHECK-NEXT:    nop[e] nop
-; CHECK-NEXT:    nop nop
 ; CHECK-NEXT:    nop nop
   %s = load float, ptr inttoptr (i16 72 to ptr)          ; quadword 4, field z
   %p = getelementptr { <4 x float>, <4 x float> }, ptr inttoptr (i16 80 to ptr), i16 0, i32 1
@@ -200,3 +201,23 @@ define void @matrix_rows() {
 }
 
 declare i16 @llvm.vu.xitop()
+
+; A field of a vector stored in a field: MR32 (y into x), nothing in the same
+; field (z), never an FMAC, which makes the bits of an integer (asfloat) that
+; are a denormal 0.
+define void @field_moves() {
+; CHECK-LABEL: field_moves:
+; CHECK:       ; %bb.0:
+; CHECK-NEXT:    nop lq.xyzw vf1, 4(vi0)
+; CHECK-NEXT:    nop mr32.xyzw vf2, vf1
+; CHECK-NEXT:    nop sq.z vf1, 10(vi0)
+; CHECK-NEXT:    nop sq.x vf2, 9(vi0)
+; CHECK-NEXT:    nop[e] nop
+; CHECK-NEXT:    nop nop
+  %q = load <4 x float>, ptr inttoptr (i16 64 to ptr)    ; quadword 4
+  %y = extractelement <4 x float> %q, i32 1
+  store float %y, ptr inttoptr (i16 144 to ptr)          ; quadword 9, x
+  %z = extractelement <4 x float> %q, i32 2
+  store float %z, ptr inttoptr (i16 168 to ptr)          ; quadword 10, z
+  ret void
+}

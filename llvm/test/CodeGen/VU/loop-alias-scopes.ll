@@ -54,3 +54,57 @@ loop:
 done:
   ret void
 }
+
+; A load from a constant address, inttoptr (1792): null + 1792, in the group
+; of the stores from null. The row of the stores is 128 or 162 by bit 0 of
+; n, so its quadwords are above the load's (112).
+; CHECK-LABEL: define void @constant_address(
+; CHECK: load <4 x float>, ptr inttoptr (i16 1792 to ptr), align 16, !alias.scope [[CIN:![0-9]+]], !noalias [[COUT:![0-9]+]]
+; CHECK: store <4 x float> %y, ptr %po, align 16, !alias.scope [[COUT]], !noalias [[CIN]]
+define void @constant_address() {
+entry:
+  %n = call i16 @llvm.vu.ilw(i16 0, i32 0)
+  %sel = and i16 %n, 1
+  %row = mul i16 %sel, 34
+  %base = add i16 %row, 128
+  br label %loop
+loop:
+  %i = phi i16 [ 0, %entry ], [ %i.next, %loop ]
+  %x = load <4 x float>, ptr inttoptr (i16 1792 to ptr)
+  %y = fadd <4 x float> %x, %x
+  %i2 = shl i16 %i, 1
+  %q = add i16 %base, %i2
+  %po = getelementptr [16 x i8], ptr null, i16 %q
+  store <4 x float> %y, ptr %po
+  %i.next = add nuw i16 %i, 1
+  %c = icmp eq i16 %i.next, 17
+  br i1 %c, label %done, label %loop
+done:
+  ret void
+}
+
+; The same with the load inside the rows (quadword 140): no scopes.
+; CHECK-LABEL: define void @constant_address_overlap(
+; CHECK: load <4 x float>, ptr inttoptr (i16 2240 to ptr), align 16{{$}}
+; CHECK: store <4 x float> %y, ptr %po, align 16{{$}}
+define void @constant_address_overlap() {
+entry:
+  %n = call i16 @llvm.vu.ilw(i16 0, i32 0)
+  %sel = and i16 %n, 1
+  %row = mul i16 %sel, 34
+  %base = add i16 %row, 128
+  br label %loop
+loop:
+  %i = phi i16 [ 0, %entry ], [ %i.next, %loop ]
+  %x = load <4 x float>, ptr inttoptr (i16 2240 to ptr)
+  %y = fadd <4 x float> %x, %x
+  %i2 = shl i16 %i, 1
+  %q = add i16 %base, %i2
+  %po = getelementptr [16 x i8], ptr null, i16 %q
+  store <4 x float> %y, ptr %po
+  %i.next = add nuw i16 %i, 1
+  %c = icmp eq i16 %i.next, 17
+  br i1 %c, label %done, label %loop
+done:
+  ret void
+}

@@ -68,8 +68,8 @@ static MachineInstr *getBranch(MachineInstr &MI) {
   return nullptr;
 }
 
-/// Returns true if the word \p Prev writes a VI register that \p Branch
-/// reads.
+/// Returns true if \p Prev, an instruction or a word, writes a VI register
+/// that \p Branch reads.
 static bool writesBranchCondition(const MachineInstr &Prev,
                                   const MachineInstr &Branch,
                                   const TargetRegisterInfo &TRI) {
@@ -78,6 +78,17 @@ static bool writesBranchCondition(const MachineInstr &Prev,
         Prev.modifiesRegister(MO.getReg(), &TRI))
       return true;
   return false;
+}
+
+/// Returns true if the word \p Prev, directly before that of \p Branch, writes
+/// a VI register whose old value the branch would read: not the result of a
+/// flag test.
+static bool isHazardBefore(MachineInstr &Prev, const MachineInstr &Branch,
+                           const TargetRegisterInfo &TRI) {
+  return any_of(VU::getWordInstrs(Prev), [&](const MachineInstr *MI) {
+    return !VUInstrInfo::isFlagCheck(MI->getOpcode()) &&
+           writesBranchCondition(*MI, Branch, TRI);
+  });
 }
 
 /// Returns the word before \p I in its block, skipping meta instructions.
@@ -149,7 +160,7 @@ static MachineInstr *fillDelaySlot(MachineInstr &BranchWord,
   // new word, which is unknown at the start of the block.
   if (Branch.isConditionalBranch()) {
     MachineInstr *PrevPrev = getPrevWord(*PrevWord);
-    if (!PrevPrev || writesBranchCondition(*PrevPrev, Branch, TRI))
+    if (!PrevPrev || isHazardBefore(*PrevPrev, Branch, TRI))
       return nullptr;
   }
 
@@ -230,6 +241,15 @@ static bool writesBranchCondition(const VU::Word &Prev,
   return false;
 }
 
+/// The same for the word directly before that of \p Branch: not the result of a
+/// flag test.
+static bool isHazardBefore(const VU::Word &Prev, const MachineInstr &Branch,
+                           const TargetRegisterInfo &TRI) {
+  return any_of(ArrayRef({Prev.Upper, Prev.Lower}), [&](MachineInstr *MI) {
+    return MI && isHazardBefore(*MI, Branch, TRI);
+  });
+}
+
 /// Returns true if \p L, the lower instruction of word \p K, may run after
 /// the words after it and the upper instruction of its word. \p SlotUpper
 /// runs in the same word as \p L.
@@ -270,7 +290,7 @@ static void finishLayout(SmallVectorImpl<VU::Word> &Words, MachineInstr &Branch,
                          VU::Word Slot, const TargetRegisterInfo &TRI) {
   unsigned B = Words.size() - 1;
   if (Branch.isConditionalBranch() &&
-      (B == 0 || writesBranchCondition(Words[B - 1], Branch, TRI)))
+      (B == 0 || isHazardBefore(Words[B - 1], Branch, TRI)))
     Words.insert(Words.begin() + B, VU::Word());
   Slot.DelaySlot = true;
   Words.push_back(Slot);
@@ -398,7 +418,7 @@ bool VUDelaySlotFiller::runOnMachineFunction(MachineFunction &MF) {
         while (Prev != MBB.begin() && std::prev(Prev)->isMetaInstruction())
           --Prev;
         if (Prev == MBB.begin() ||
-            writesBranchCondition(*std::prev(Prev), *Branch, TRI)) {
+            isHazardBefore(*std::prev(Prev), *Branch, TRI)) {
           BuildMI(MBB, I, Branch->getDebugLoc(), TII.get(VU::NOP));
           Changed = true;
         }

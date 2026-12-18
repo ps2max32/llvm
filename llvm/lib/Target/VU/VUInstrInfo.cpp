@@ -8,6 +8,7 @@
 
 #include "VUInstrInfo.h"
 #include "MCTargetDesc/VUMCTargetDesc.h"
+#include "VUSelectionDAGInfo.h"
 #include "VUSubtarget.h"
 #include "llvm/CodeGen/DFAPacketizer.h"
 #include "llvm/CodeGen/MachineInstrBuilder.h"
@@ -238,6 +239,10 @@ bool VUInstrInfo::expandPostRAPseudo(MachineInstr &MI) const {
     Build(VU::FCAND).add(MI.getOperand(1));
     break;
 
+  case VU::FCOR_VI1:
+    Build(VU::FCOR).add(MI.getOperand(1));
+    break;
+
   case VU::CLIP_FCAND:
     Build(VU::CLIP).add(MI.getOperand(1)).add(MI.getOperand(2));
     Build(VU::FCAND).add(MI.getOperand(3));
@@ -259,8 +264,10 @@ bool VUInstrInfo::expandPostRAPseudo(MachineInstr &MI) const {
     // MOVE<m> d, s; the tied source is kept in the other fields.
     RegState SrcState =
         RegState::Implicit | getUndefRegState(MI.getOperand(1).isUndef());
-    BuildDef(VU::MOVE, MI.getOperand(0).getReg())
-        .addImm(MI.getOperand(3).getImm())
+    unsigned M = MI.getOperand(3).getImm();
+    BuildDef(M & VUISD::MergeBits ? VU::MOVE_BITS : VU::MOVE,
+             MI.getOperand(0).getReg())
+        .addImm(M & 0xF)
         .add(MI.getOperand(2))
         .addReg(MI.getOperand(0).getReg(), SrcState);
     break;
@@ -327,9 +334,7 @@ static bool isVIReg(Register Reg, const MachineRegisterInfo &MRI) {
   return isReg(VU::VIRegClass, Reg, MRI);
 }
 
-/// Returns true if a conditional branch may directly follow \p MI when it
-/// reads a VI register written by \p MI.
-static bool isFlagCheck(unsigned Opc) {
+bool VUInstrInfo::isFlagCheck(unsigned Opc) {
   switch (Opc) {
   case VU::FCAND:
   case VU::FCEQ:
@@ -345,6 +350,10 @@ static bool isFlagCheck(unsigned Opc) {
   default:
     return false;
   }
+}
+
+bool VUInstrInfo::isUntestedFlags(const MachineOperand &MO) {
+  return MO.isReg() && MO.isDef() && MO.getReg() == VU::SF && MO.isDead();
 }
 
 unsigned VUInstrInfo::getResultLatency(const MachineInstr &MI,
@@ -815,6 +824,21 @@ VUInstrInfo::analyzeLoopForPipelining(MachineBasicBlock *LoopBB) const {
   if (analyzeBranch(*LoopBB, TBB, FBB, Cond) || !FBB || TBB == FBB)
     return nullptr;
   assert((TBB == LoopBB || FBB == LoopBB) && "not a single block loop");
+  // The clipping flags keep a history, and nothing ties a CLIP of the next
+  // iteration to a test of this one: one CLIP with its test (CLIP_FCAND) is
+  // all that can be overlapped. A GIF packet is complete before its XGKICK,
+  // and a yield ends a batch.
+  unsigned Clips = 0, Tests = 0;
+  for (const MachineInstr &MI : *LoopBB) {
+    if (MI.getOpcode() == VU::XGKICK || MI.getOpcode() == VU::YIELD)
+      return nullptr;
+    if (MI.modifiesRegister(VU::CF, /*TRI=*/nullptr))
+      ++Clips;
+    else if (MI.readsRegister(VU::CF, /*TRI=*/nullptr))
+      ++Tests;
+  }
+  if (Clips > 1 || (Clips && Tests))
+    return nullptr;
   // Branch to the exit when the condition is true.
   if (TBB == LoopBB)
     reverseBranchCondition(Cond);

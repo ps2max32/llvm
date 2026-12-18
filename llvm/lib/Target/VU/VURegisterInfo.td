@@ -32,6 +32,7 @@ def Q   : VUReg<0, "q">,   DwarfRegNum<[50]>; // FDIV result
 def P   : VUReg<0, "p">,   DwarfRegNum<[51]>; // EFU result (VU1)
 def R   : VUReg<0, "r">,   DwarfRegNum<[52]>; // Random number
 def CF  : VUReg<0, "cf">,  DwarfRegNum<[53]>; // Clipping flags
+def SF  : VUReg<0, "sf">,  DwarfRegNum<[54]>; // MAC and status flags
 
 // VF registers hold vectors, and scalar floats in the x field.
 def VF : RegisterClass<"VU", [v4f32, v4i32, f32], 128,

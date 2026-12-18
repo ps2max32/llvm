@@ -42,6 +42,57 @@ define void @int_ops() {
   ret void
 }
 
+; There is no IXOR, shifter or sign extension: a ^ b is (a | b) - (a & b), a
+; select of bit 0 is 0 - (a & 1) masked, and the low 8 bits signed are
+; (a & 255) - 2 (a & 128). Patterns, so that the combiner does not make the
+; XOR or the extension of them again (it did, forever).
+define void @bit_ops() {
+; CHECK-LABEL: bit_ops:
+; CHECK:       ; %bb.0:
+; CHECK-NEXT:    nop xitop vi1
+; CHECK-NEXT:    nop iaddiu vi5, vi0, 1
+; CHECK-NEXT:    nop ilw.y vi2, 0(vi1)
+; CHECK-NEXT:    nop isubiu vi6, vi0, 1
+; CHECK-NEXT:    nop iand vi3, vi2, vi1
+; CHECK-NEXT:    nop ior vi4, vi2, vi1
+; CHECK-NEXT:    nop isub vi3, vi4, vi3
+; CHECK-NEXT:    nop iand vi4, vi2, vi5
+; CHECK-NEXT:    nop iand vi7, vi2, vi6
+; CHECK-NEXT:    nop ior vi6, vi2, vi6
+; CHECK-NEXT:    nop isub vi4, vi0, vi4
+; CHECK-NEXT:    nop isub vi6, vi6, vi7
+; CHECK-NEXT:    nop iaddiu vi7, vi0, 34
+; CHECK-NEXT:    nop iand vi5, vi6, vi5
+; CHECK-NEXT:    nop iand vi4, vi4, vi7
+; CHECK-NEXT:    nop iaddiu vi6, vi0, 255
+; CHECK-NEXT:    nop iaddiu vi7, vi0, 128
+; CHECK-NEXT:    nop iand vi6, vi2, vi6
+; CHECK-NEXT:    nop iand vi2, vi2, vi7
+; CHECK-NEXT:    nop iadd vi3, vi3, vi4
+; CHECK-NEXT:    nop iadd vi2, vi2, vi2
+; CHECK-NEXT:    nop iadd vi3, vi3, vi5
+; CHECK-NEXT:    nop isub vi2, vi6, vi2
+; CHECK-NEXT:    nop iadd vi2, vi3, vi2
+; CHECK-NEXT:    nop isw.w vi2, 0(vi1)
+; CHECK-NEXT:    nop[e] nop
+; CHECK-NEXT:    nop nop
+; CHECK-NEXT:    nop nop
+  %t = call i16 @llvm.vu.xitop()
+  %a = call i16 @llvm.vu.ilw(i16 %t, i32 1)
+  %x = xor i16 %a, %t
+  %bit = trunc i16 %a to i1
+  %s = select i1 %bit, i16 34, i16 0
+  %n = xor i16 %a, -1
+  %m = and i16 %n, 1
+  %lo = trunc i16 %a to i8
+  %sx = sext i8 %lo to i16
+  %r = add i16 %x, %s
+  %r2 = add i16 %r, %m
+  %r3 = add i16 %r2, %sx
+  call void @llvm.vu.isw(i16 %r3, i16 %t, i32 3)
+  ret void
+}
+
 ; There is no integer multiplier or shifter: constants are sums of doublings.
 define void @mul_const() {
 ; CHECK-LABEL: mul_const:

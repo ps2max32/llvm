@@ -55,6 +55,13 @@ public:
 
   // Scheduling. All latencies are in micro instruction words.
 
+  /// Returns true for the tests of the flags. A conditional branch that reads
+  /// the VI register that one writes may follow it directly.
+  static bool isFlagCheck(unsigned Opc);
+  /// Returns true if \p MO is a result that only stands for the MAC and status
+  /// flags that nothing tests (VUFlagTests).
+  static bool isUntestedFlags(const MachineOperand &MO);
+
   /// Returns the number of words after \p MI until its result in operand
   /// \p DefIdx can be read without a stall (VUSchedule.td).
   static unsigned getResultLatency(const MachineInstr &MI, unsigned DefIdx);

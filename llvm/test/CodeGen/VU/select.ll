@@ -228,15 +228,13 @@ define void @logic() {
 define void @branch() {
 ; CHECK-LABEL: branch:
 ; CHECK:       ; %bb.0: ; %entry
-; CHECK-NEXT:    nop loi 0x7f000000
-; CHECK-NEXT:    addi.x vf2, vf0, i lq.xyzw vf1, 0(vi0)
-; CHECK-NEXT:    mulx.xyzw vf2, vf1, vf2x nop
-; CHECK-NEXT:    maxx.xyzw vf2, vf2, vf0x nop
-; CHECK-NEXT:    miniw.xyzw vf2, vf2, vf0w nop
-; CHECK-NEXT:    ftoi0.x vf2, vf2 nop
-; CHECK-NEXT:    nop mtir vi1, vf2x
+; CHECK-NEXT:    nop lq.xyzw vf1, 0(vi0)
+; CHECK-NEXT:    subx.x vf2, vf1, vf0x nop
 ; CHECK-NEXT:    nop nop
-; CHECK-NEXT:    nop ibeq vi1, vi0, .LBB7_2
+; CHECK-NEXT:    nop nop
+; CHECK-NEXT:    nop nop
+; CHECK-NEXT:    nop fsand vi1, 3
+; CHECK-NEXT:    nop ibne vi1, vi0, .LBB7_2
 ; CHECK-NEXT:    nop nop
 ; CHECK-NEXT:  .LBB7_1: ; %t
 ; CHECK-NEXT:    nop sq.xyzw vf1, 4(vi0)

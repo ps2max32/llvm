@@ -151,7 +151,7 @@ foreach N = [10, 11, 17, 23, 28, 43, 53] in {
 def : InstRW<[VUWriteAcc], (instregex "^(ADD|SUB|MUL|MADD|MSUB)A[iqwxyz]?$",
                                       "^OPMULA$")>;
 def : InstRW<[VUWriteLower4],
-             (instregex "^(LQ|ILW|ILWR|MOVE|MR32|MFIR|MFP|RGET|INSERT_VI)$")>;
+             (instregex "^(LQ|ILW|ILWR|MOVE(_BITS)?|MR32|MFIR|MFP|RGET|INSERT_VI)$")>;
 // The loaded VF, and the base register or R.
 def : InstRW<[VUWriteLower4, VUWriteLower], (instregex "^(LQI|LQD|RNEXT)$")>;
 def : InstRW<[VUWriteWait], (instregex "^WAIT[QP]$")>;

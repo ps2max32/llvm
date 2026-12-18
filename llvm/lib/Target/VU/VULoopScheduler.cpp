@@ -35,8 +35,14 @@
 // for the results of the blocks before them, and a result that is read after
 // the block is ready no later than before, so that no block after it waits
 // longer. A VI register is ready no later after the last word, too: a branch
-// that reads it in the next word does not wait for it. A block that tests a
-// MAC or status flag is left as it is: the flags are not registers.
+// that reads it in the next word does not wait for it.
+//
+// A test of the MAC and status flags sees those of the last FMAC operation
+// that was issued 4 or more cycles before it. The operation that it tests
+// comes 4 cycles before it, and the others before that one, or from 3 cycles
+// before the test on. The latter needs the exact cycles, so it is not done in
+// a loop, whose first iteration can wait for the blocks before it, or where
+// VUHazards may insert a word.
 //
 //===----------------------------------------------------------------------===//
 
@@ -129,6 +135,7 @@ public:
                 SmallVectorImpl<bool> &UseAlt, unsigned &Steps) const;
 
 private:
+  bool addFlagEdges(const DenseMap<unsigned, unsigned> &WordOf);
   int getLatency(unsigned Def, Register Reg, unsigned Use,
                  const MachineOperand &UseMO) const;
 };
@@ -237,6 +244,48 @@ int LoopGraph::getLatency(unsigned Def, Register Reg, unsigned Use,
       .value_or(1);
 }
 
+/// The dependences of the MAC and status flags (SF). Returns false if a test
+/// and the operation that it tests are not both in the block.
+bool LoopGraph::addFlagEdges(const DenseMap<unsigned, unsigned> &WordOf) {
+  SmallVector<unsigned, 4> Tests, Tested;
+  SmallVector<unsigned, 32> Setters;
+  bool Exact = !IsLoop;
+  for (unsigned I = 0, E = Instrs.size(); I != E; ++I) {
+    const MachineInstr &MI = *Instrs[I];
+    if (MI.readsRegister(VU::SF, /*TRI=*/nullptr))
+      Tests.push_back(I);
+    if (int Idx = MI.findRegisterDefOperandIdx(VU::SF, /*TRI=*/nullptr);
+        Idx >= 0) {
+      Setters.push_back(I);
+      if (!MI.getOperand(Idx).isDead())
+        Tested.push_back(I);
+    }
+    for (MCRegister Reg : {VU::Q, VU::P, VU::CF})
+      if (MI.readsRegister(Reg, /*TRI=*/nullptr))
+        Exact = false;
+  }
+  if (Tests.size() != Tested.size())
+    return false;
+  for (auto [T, F] : zip_equal(Tests, Tested)) {
+    unsigned WT = WordOf.lookup(T), WF = WordOf.lookup(F);
+    if (WF >= WT)
+      return false;
+    int Latency = VUInstrInfo::getResultLatency(
+        *Instrs[F],
+        Instrs[F]->findRegisterDefOperandIdx(VU::SF, /*TRI=*/nullptr));
+    Edges.push_back({F, T, Latency, 0});
+    for (unsigned G : Setters) {
+      if (G == F)
+        continue;
+      if (WordOf.lookup(G) < WF)
+        Edges.push_back({G, F, 1, 0});
+      else
+        Edges.push_back({T, G, Exact ? 1 - Latency : 0, 0});
+    }
+  }
+  return true;
+}
+
 /// Collects the instructions of \p MBB, a loop if \p Loop, and their
 /// dependences. A loop is a sequence of words that ends in the word of its
 /// conditional branch and the delay slot; another block may end in a branch
@@ -320,7 +369,8 @@ bool LoopGraph::build(MachineBasicBlock &MBB, bool Loop) {
     for (unsigned N : Word)
       for (const MachineOperand &MO : Instrs[N]->all_uses()) {
         Register Reg = MO.getReg();
-        if (!Reg || Reg == VU::VF0 || Reg == VU::VI0 || FreeBases.count(&MO))
+        if (!Reg || Reg == VU::VF0 || Reg == VU::VI0 || Reg == VU::SF ||
+            FreeBases.count(&MO))
           continue;
         auto It = LastDef.find(Reg);
         if (It != LastDef.end())
@@ -333,6 +383,8 @@ bool LoopGraph::build(MachineBasicBlock &MBB, bool Loop) {
     for (unsigned N : Word) {
       for (const MachineOperand &MO : Instrs[N]->all_defs()) {
         Register Reg = MO.getReg();
+        if (Reg == VU::SF)
+          continue;
         // Reads of the old value come before, or in the same word.
         for (unsigned R : Readers[Reg])
           if (R != N)
@@ -403,7 +455,7 @@ bool LoopGraph::build(MachineBasicBlock &MBB, bool Loop) {
     }
     return false;
   });
-  if (TestsFlags && !IsLoop)
+  if (!addFlagEdges(WordOf))
     return false;
   for (MachineInstr *MI : Instrs) {
     if (!GetResources(MI->getOpcode(), Resources.emplace_back()))
@@ -769,7 +821,8 @@ static int getBlockCycles(ArrayRef<VU::Word> Words, DefMap &Defs,
     for (MachineInstr *MI : {W.Upper, W.Lower})
       if (MI)
         for (const MachineOperand &MO : MI->all_defs())
-          Defs[MO.getReg()] = {MI, Cycle};
+          if (!VUInstrInfo::isUntestedFlags(MO))
+            Defs[MO.getReg()] = {MI, Cycle};
   }
   return Cycle + 1;
 }
@@ -1123,13 +1176,30 @@ bool VULoopScheduler::runOnMachineFunction(MachineFunction &MF) {
       MO->setImm(Offset);
     for (MachineInstr *MI : Best->Switched)
       switchForm(*MI, TII);
-    if (!IsLoop)
+    // The flags that a test reads depend on the cycles, so the empty words of
+    // its block stay; and recomputeLivenessFlags does not know the results
+    // that are a reserved register.
+    SmallPtrSet<const MachineInstr *, 4> Tested;
+    bool TestsFlags = false;
+    for (const MachineInstr &MI : MBB.instrs()) {
+      if (MI.isBundle())
+        continue;
+      TestsFlags |= MI.readsRegister(VU::SF, /*TRI=*/nullptr);
+      if (int Idx = MI.findRegisterDefOperandIdx(VU::SF, /*TRI=*/nullptr);
+          Idx >= 0 && !MI.getOperand(Idx).isDead())
+        Tested.insert(&MI);
+    }
+    if (!IsLoop && !TestsFlags)
       removeEmptyWords(Best->Words, Best->Cycles, Incoming, TII, Itin, TRI);
     VU::rebuildWords(MBB, Best->Words, TII, Best->DL);
     for (MachineInstr *MI : Old)
       MI->eraseFromParent();
     // The order changed, and with it the last reads of the registers.
     recomputeLivenessFlags(MBB);
+    for (MachineInstr &MI : MBB.instrs())
+      if (int Idx = MI.findRegisterDefOperandIdx(VU::SF, /*TRI=*/nullptr);
+          Idx >= 0 && !MI.isBundle())
+        MI.getOperand(Idx).setIsDead(!Tested.count(&MI));
     Changed = true;
   }
   return Changed;

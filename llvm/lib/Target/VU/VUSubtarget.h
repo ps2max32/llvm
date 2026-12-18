@@ -47,6 +47,12 @@ public:
   bool enableMachineScheduler() const override { return true; }
   bool enablePostRAScheduler() const override { return true; }
 
+  // The flags that VUFlagTests adds to an FMAC operation are not in its
+  // description: the latency to their test.
+  void adjustSchedDependency(SUnit *Def, int DefOpIdx, SUnit *Use, int UseOpIdx,
+                             SDep &Dep,
+                             const TargetSchedModel *SchedModel) const override;
+
   // Software pipelining. There is no spilling, so the pipeliner must keep the
   // register pressure within the register file.
   void overridePipelinerPolicy(MachinePipelinerPolicy &Policy) const override;

@@ -263,6 +263,9 @@ multiclass FmacOp<string mn, bits<6> op, bits<4> opbc, bits<6> opq,
   }
 }
 
+// The MAC and status flags are not among the results here: VUFlagTests adds
+// them (SF) in a function that tests them.
+let SetsFlags = 1 in {
 defm ADD  : FmacOp<"add",  0x28, 0b0000, 0x20, 0x22, 0x28, 0b00000, 0x20, 0x22>;
 defm SUB  : FmacOp<"sub",  0x2c, 0b0001, 0x24, 0x26, 0x2c, 0b00001, 0x24, 0x26>;
 defm MUL  : FmacOp<"mul",  0x2a, 0b0110, 0x1c, 0x1e, 0x2a, 0b00110, 0x1c, 0x1e>;
@@ -270,6 +273,7 @@ defm MADD : FmacOp<"madd", 0x29, 0b0010, 0x21, 0x23, 0x29, 0b00010, 0x21, 0x23,
                    true>;
 defm MSUB : FmacOp<"msub", 0x2d, 0b0011, 0x25, 0x27, 0x2d, 0b00011, 0x25, 0x27,
                    true>;
+} // SetsFlags = 1
 
 // MAX and MINI have no q and no ACC forms.
 multiclass MinMaxOp<string mn, bits<6> op, bits<4> opbc, bits<6> opi> {
@@ -283,6 +287,7 @@ defm MAX  : MinMaxOp<"max",  0x2b, 0b0100, 0x1d>;
 defm MINI : MinMaxOp<"mini", 0x2f, 0b0101, 0x1f>;
 
 // Outer product: OPMULA.xyz ACC, fs, ft and OPMSUB.xyz fd, fs, ft.
+let SetsFlags = 1 in {
 def OPMULA : VUUpperExt<0x2e, (outs ACCR:$acc), (ins VF:$fs, VF:$ft),
                         "opmula.xyz\tacc, $fs, $ft"> {
   bits<0> acc;
@@ -304,6 +309,8 @@ def OPMSUB : VUUpperOp<0x2e, (outs VF:$fd), (ins ACCR:$accin, VF:$fs, VF:$ft),
   let Inst{15-11} = fs;
   let Inst{10-6} = fd;
 }
+
+} // SetsFlags = 1
 
 def ABS : U2<0x1d, "abs">;
 
@@ -515,6 +522,10 @@ class MoveFF<bits<7> idx, string mn>
 }
 
 def MOVE : MoveFF<0x30, "move">;
+// A MOVE of fields that are the bits of integers, which an ADD with vf0 would
+// not keep (VULoopScheduler).
+let isCodeGenOnly = 1 in
+def MOVE_BITS : MoveFF<0x30, "move">;
 def MR32 : MoveFF<0x31, "mr32">;
 
 def MFIR : VULowerExt<0x3d, (outs VF:$ft), (ins dest:$dest, VI:$is),
@@ -632,6 +643,7 @@ class StatusFlagOp<bits<7> op, string mn>
   let Inst{20-16} = it;
   let Inst{15-11} = 0;
   let Inst{10-0} = imm{10-0};
+  let Uses = [SF];
 }
 
 def FSEQ  : StatusFlagOp<0x14, "fseq">;
@@ -654,6 +666,7 @@ class MACFlagOp<bits<7> op, string mn>
   let Inst{20-16} = it;
   let Inst{15-11} = is;
   let Inst{10-0} = 0;
+  let Uses = [SF];
 }
 
 def FMEQ  : MACFlagOp<0x18, "fmeq">;

@@ -34,6 +34,7 @@ extern "C" LLVM_EXTERNAL_VISIBILITY void LLVMInitializeVUTarget() {
   initializeVUAsmPrinterPass(PR);
   initializeVUDAGToDAGISelLegacyPass(PR);
   initializeVUDelaySlotFillerPass(PR);
+  initializeVUFlagTestsPass(PR);
   initializeVUPacketizerPass(PR);
   initializeVUFoldQPass(PR);
   initializeVUInvariantFieldsPass(PR);
@@ -211,6 +212,7 @@ public:
       addPass(createVUFoldQCopiesPass());
       addPass(createVUFoldInsertFieldPass());
     }
+    addPass(createVUFlagTestsPass());
   }
 
   void addPreEmitPass() override {

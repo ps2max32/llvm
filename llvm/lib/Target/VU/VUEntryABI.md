@@ -51,7 +51,7 @@ constant offset selects the fields: `float`, `<2 x float>`, `<3 x float>`,
 | 1 | uniform | `!vu.uniform !{i32 <byte offset>}` | a fixed place in the uniforms (of the context, for a vertex program); read only |
 | 2 | vertex input | `!vu.input !{i32 <order>, !"<format>"}` | quadword `order` of the vertex's inputs |
 | 3 | vertex output | `!vu.output !{i32 <order>, !"<GIF register>"}` | quadword `order` of the vertex's GIF registers |
-| 4 | items | `[0 x T]`, `sizeof(T)` a multiple of 16 | the items of a compute batch |
+| 4 | items | `[0 x T]`, `sizeof(T)` a multiple of 16 | the items of a compute batch; with `!vu.memory !{}` VU data memory itself, from quadword 0 (T a quadword) |
 | 5 | private | `!vu.carry !{}` keeps the value from item to item | a register (an alloca, promoted) |
 
 A private global without `!vu.carry` starts each item with its initializer.
@@ -77,6 +77,10 @@ w of `st`, z and w of `uv`, x, y and z of `fog`.
 | `void @llvm.vu.yield()` | the end of a run (E bit); MSCNT continues after it with the registers kept (made by the entry lowering) |
 | `void @llvm.vu.clip(<4 x float> v, <4 x float> w)` | CLIPw.xyz: judges x, y, z of `v` against ±\|w.w\|; the clipping flags keep the last four judgements (six bits each, the last in bits 0-5) |
 | `i16 @llvm.vu.fcand(i32 immarg mask)` | FCAND: 1 when the clipping flags and `mask` (24 bits) have a bit in common, else 0 |
+| `i16 @llvm.vu.fcor(i32 immarg mask)` | FCOR: 1 when the clipping flags and `mask` together have all 24 bits set, else 0 |
+| `i16 @llvm.vu.fcget()` | FCGET: the last two judgements, 12 bits |
+| `i16 @llvm.vu.xtop()`, `@llvm.vu.xitop()` | the quadword address of the buffer that the VIF filled (TOP, VU1), and ITOP |
+| `void @llvm.vu.xgkick(i16 at)` | starts the GIF packet at quadword `at` (VU1) |
 
 The clipping flags are inaccessible memory to the IR: the calls keep their
 order. A test sees a CLIP 4 cycles after it (no interlock; the compiler keeps
@@ -168,6 +172,12 @@ the order they are transformed; so is `"vu-buffer-qw"`.
 SIZE ...   the items, ITEM_QW quadwords each (sent and read back in place)
 ```
 
+**Compute program over VU memory** (items with `!vu.memory`): the uniforms are
+from quadword 0, and the rest is the program's, which does its own buffers
+(XTOP), packets (XGKICK) and batches. There is no item count: the item
+intrinsics are an error. The uniforms are read at the start of the program, not
+after a yield, and the program does not write them through the memory.
+
 ## The header
 
 The macros (prefix `VU_` and the entry's name in upper case, `VU_LVL2_...`)
@@ -176,7 +186,8 @@ program `ENTRY BUF_QW UNI_QW CTX_AT CTX_QW NCTX ITEM_QW OUT_QW MAX_N ALIGN
 COUNTS IN_AT OUT_AT NREG REGS NIN IN_<input> INPUTS`, for an indexed one also
 `INDEXED MAX_I EMPTY_AT TAB_AT IDX_AT` (OUT_AT is then an address of data
 memory, not of the buffer), for a compute program `N <items> SIZE ENTRY
-ITEM_QW FORMAT DBUF`, and for both the quadword of each uniform (`<uniform>`:
+ITEM_QW FORMAT DBUF` (over VU memory only `ENTRY` and `DATA_AT`, the first
+quadword after the uniforms), and for both the quadword of each uniform (`<uniform>`:
 from 0 in the uniforms of a vertex program, in data memory for a compute
 program; with its field in a comment if it does not start a quadword) and `SPILL_QW`.
 `INPUTS` has one `{format, unsigned, bytes, STMASK}` per input; STMASK is 0,
@@ -209,10 +220,10 @@ llc -mtriple=vu -mcpu=vu0|vu1 -O3 -filetype=obj
 | `SV_VertexID` (built-in 42) | `llvm.vu.item.index` |
 | outputs (8) `GIF_<register>[_<suffix>]` | outputs |
 | `SV_Position` | an error: a vertex program writes GIF registers |
-| the structured buffer (`resource.getpointer`, `getdimensions.x`) | the items; `llvm.vu.item.count` |
+| the structured buffer (`resource.getpointer`, `getdimensions.x`) | the items; `llvm.vu.item.count`; in register space 1 (vu.hlsli: `VU_MEMORY`) the items with `!vu.memory` |
 | `SV_DispatchThreadID` (`spv.thread.id` 0) | `llvm.vu.item.index` |
 | a static (10) that is written | a private global with `!vu.carry` |
-| calls to a declared `vu::__<name>` (vu.hlsli: `__clip`, `__fcand`), after inlining into the entry | `llvm.vu.<name>` |
+| calls to a declared `vu::__<name>` (vu.hlsli: `__clip`, `__fcand`, `__fcor`, `__fcget`; in a compute program `__xtop`, `__xitop`, `__xgkick`, `__yield`), after inlining into the entry | `llvm.vu.<name>` |
 | `llvm.spv.*` math, `llvm.matrix.multiply` | generic IR |
 | convergence tokens | removed |
 

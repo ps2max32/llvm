@@ -100,6 +100,13 @@ public:
 };
 } // namespace
 
+void VUSubtarget::adjustSchedDependency(
+    SUnit *Def, int DefOpIdx, SUnit *Use, int UseOpIdx, SDep &Dep,
+    const TargetSchedModel *SchedModel) const {
+  if (Dep.getKind() == SDep::Data && Dep.getReg() == VU::SF && Def->isInstr())
+    Dep.setLatency(VUInstrInfo::getResultLatency(*Def->getInstr(), DefOpIdx));
+}
+
 void VUSubtarget::getSMSMutations(
     std::vector<std::unique_ptr<ScheduleDAGMutation>> &Mutations) const {
   Mutations.push_back(std::make_unique<ResultRegOrder>());

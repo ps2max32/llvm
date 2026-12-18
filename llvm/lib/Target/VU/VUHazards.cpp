@@ -26,7 +26,9 @@
 // The clipping flags have no interlock either: a flag test (FCAND, FCOR,
 // FCEQ, FCGET) sees a CLIP (or FCSET) 4 cycles after it. There is no wait
 // instruction: a test that comes too early gets empty words before it, as
-// many as the cycle model (VUWords) counts as a stall.
+// many as the cycle model (VUWords) counts as a stall. The tests of the MAC and
+// status flags (FSAND and the like) are the same, after the operation whose
+// flags they test (VUFlagTests).
 //
 //===----------------------------------------------------------------------===//
 
@@ -178,27 +180,30 @@ static void waitOnEdge(MachineBasicBlock &Pred, MachineBasicBlock &MBB,
   Wait->addSuccessor(&MBB);
 }
 
-/// The latency of the clipping flags written by \p MI in words, or 0.
-static unsigned getCFLatency(const MachineInstr &MI) {
-  int Idx = MI.findRegisterDefOperandIdx(VU::CF, /*TRI=*/nullptr);
-  return Idx < 0 ? 0 : VUInstrInfo::getResultLatency(MI, Idx);
+/// The latency of the flags \p Reg (CF or SF) written by \p MI in words, or 0.
+/// 0 for MAC and status flags that nothing tests.
+static unsigned getFlagLatency(const MachineInstr &MI, MCRegister Reg) {
+  int Idx = MI.findRegisterDefOperandIdx(Reg, /*TRI=*/nullptr);
+  return Idx < 0 || VUInstrInfo::isUntestedFlags(MI.getOperand(Idx))
+             ? 0
+             : VUInstrInfo::getResultLatency(MI, Idx);
 }
 
-/// A test of the clipping flags (CLIP reads them too, in its pipeline).
-static bool testsCF(const Word &W) {
-  return any_of(W.Instrs, [](const MachineInstr *MI) {
-    return MI->readsRegister(VU::CF, nullptr) && !getCFLatency(*MI);
+/// A test of the flags \p Reg (CLIP reads CF too, in its pipeline).
+static bool testsFlags(const Word &W, MCRegister Reg) {
+  return any_of(W.Instrs, [&](const MachineInstr *MI) {
+    return MI->readsRegister(Reg, nullptr) && !getFlagLatency(*MI, Reg);
   });
 }
 
-/// Steps over one word for the clipping flags, as stepWord does for Q.
-/// Returns the empty words that must come before it.
-static unsigned stepWordCF(const Word &W, unsigned &Need) {
-  unsigned Wait = testsCF(W) ? Need : 0;
+/// Steps over one word for the flags \p Reg, as stepWord does for Q. Returns
+/// the empty words that must come before it.
+static unsigned stepWordFlags(const Word &W, MCRegister Reg, unsigned &Need) {
+  unsigned Wait = testsFlags(W, Reg) ? Need : 0;
   Need -= Wait;
   unsigned Latency = 0;
   for (const MachineInstr *MI : W.Instrs)
-    Latency = std::max(Latency, getCFLatency(*MI));
+    Latency = std::max(Latency, getFlagLatency(*MI, Reg));
   if (Latency)
     Need = Latency - 1;
   else if (Need)
@@ -206,16 +211,17 @@ static unsigned stepWordCF(const Word &W, unsigned &Need) {
   return Wait;
 }
 
-/// Puts empty words before the tests of the clipping flags that come too
-/// early after a CLIP on some path.
-static bool fixClipFlagTests(MachineFunction &MF, const TargetInstrInfo &TII) {
+/// Puts empty words before the tests of the flags \p Reg that come too early
+/// after the instruction that sets them on some path.
+static bool fixFlagTests(MachineFunction &MF, MCRegister Reg,
+                         const TargetInstrInfo &TII) {
   DenseMap<const MachineBasicBlock *, unsigned> NeedIn;
   for (bool Iterate = true; Iterate;) {
     Iterate = false;
     for (MachineBasicBlock &MBB : MF) {
       unsigned Need = NeedIn.lookup(&MBB);
       for (MachineInstr &MI : MBB)
-        stepWordCF(getWord(MI), Need);
+        stepWordFlags(getWord(MI), Reg, Need);
       for (MachineBasicBlock *Succ : MBB.successors()) {
         unsigned &In = NeedIn[Succ];
         if (Need > In) {
@@ -230,7 +236,7 @@ static bool fixClipFlagTests(MachineFunction &MF, const TargetInstrInfo &TII) {
     unsigned Need = NeedIn.lookup(&MBB);
     for (auto I = MBB.begin(), E = MBB.end(); I != E; ++I) {
       Word W = getWord(*I);
-      unsigned Wait = stepWordCF(W, Need);
+      unsigned Wait = stepWordFlags(W, Reg, Need);
       if (!Wait)
         continue;
       // In a delay slot the words go before the branch, which must not write
@@ -242,10 +248,11 @@ static bool fixClipFlagTests(MachineFunction &MF, const TargetInstrInfo &TII) {
         At = std::prev(I);
         while (At->isMetaInstruction())
           --At;
-        if (any_of(getWord(*At).Instrs,
-                   [](const MachineInstr *MI) { return getCFLatency(*MI); }))
-          report_fatal_error("VU: a clipping flag test in the delay slot of "
-                             "the word of its CLIP");
+        if (any_of(getWord(*At).Instrs, [&](const MachineInstr *MI) {
+              return getFlagLatency(*MI, Reg);
+            }))
+          report_fatal_error("VU: a flag test in the delay slot of the word "
+                             "that sets the flags");
       }
       DebugLoc DL = W.Instrs.front()->getDebugLoc();
       for (unsigned K = 0; K != Wait; ++K)
@@ -254,6 +261,36 @@ static bool fixClipFlagTests(MachineFunction &MF, const TargetInstrInfo &TII) {
     }
   }
   return Changed;
+}
+
+/// Checks that the last FMAC operation 4 or more words before each test of the
+/// status flags is the one that it tests.
+static void checkStatusFlagTests(MachineFunction &MF) {
+  for (MachineBasicBlock &MBB : MF) {
+    // The FMAC operations, last one first, and their words.
+    SmallVector<std::pair<const MachineInstr *, unsigned>, 32> Setters;
+    unsigned N = 0;
+    for (MachineInstr &MI : MBB) {
+      Word W = getWord(MI);
+      if (W.Instrs.empty())
+        continue;
+      if (testsFlags(W, VU::SF)) {
+        auto It = find_if(reverse(Setters),
+                          [&](const auto &S) { return S.second + 4 <= N; });
+        bool Early = any_of(W.Instrs, [](const MachineInstr *I) {
+          return getFlagLatency(*I, VU::SF);
+        });
+        if (Early ||
+            (It != Setters.rend() && !getFlagLatency(*It->first, VU::SF)))
+          report_fatal_error("VU: the status flags of a comparison are "
+                             "overwritten before their test");
+      }
+      for (const MachineInstr *I : W.Instrs)
+        if (I->modifiesRegister(VU::SF, /*TRI=*/nullptr))
+          Setters.push_back({I, N});
+      ++N;
+    }
+  }
 }
 
 bool VUHazards::runOnMachineFunction(MachineFunction &MF) {
@@ -372,6 +409,8 @@ bool VUHazards::runOnMachineFunction(MachineFunction &MF) {
       Changed = true;
     }
   }
-  Changed |= fixClipFlagTests(MF, TII);
+  for (MCRegister Reg : {VU::CF, VU::SF})
+    Changed |= fixFlagTests(MF, Reg, TII);
+  checkStatusFlagTests(MF);
   return Changed;
 }

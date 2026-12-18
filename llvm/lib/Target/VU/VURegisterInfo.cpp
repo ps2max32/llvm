@@ -36,8 +36,9 @@ BitVector VURegisterInfo::getReservedRegs(const MachineFunction &MF) const {
   // VF0 is (0, 0, 0, 1) and VI0 is 0.
   Reserved.set(VU::VF0);
   Reserved.set(VU::VI0);
-  // CF: the clipping flags, ordered by its implicit operands only.
-  for (MCRegister R : {VU::I, VU::P, VU::R, VU::CF})
+  // CF, SF: the clipping flags, and the MAC and status flags, ordered by
+  // their implicit operands only.
+  for (MCRegister R : {VU::I, VU::P, VU::R, VU::CF, VU::SF})
     Reserved.set(R);
   return Reserved;
 }

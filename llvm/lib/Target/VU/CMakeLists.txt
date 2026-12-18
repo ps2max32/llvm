@@ -19,6 +19,7 @@ add_llvm_target(VUCodeGen
   VUAsmPrinter.cpp
   VUDelaySlotFiller.cpp
   VUEntryLowering.cpp
+  VUFlagTests.cpp
   VUFoldInsertField.cpp
   VUFoldQ.cpp
   VUInvariantFields.cpp

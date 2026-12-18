@@ -20,6 +20,7 @@ class VUTargetMachine;
 
 FunctionPass *createVUISelDag(VUTargetMachine &TM, CodeGenOptLevel OptLevel);
 FunctionPass *createVUDelaySlotFillerPass();
+FunctionPass *createVUFlagTestsPass();
 FunctionPass *createVUPacketizerPass();
 FunctionPass *createVUFoldQPass();
 FunctionPass *createVUInvariantFieldsPass();
@@ -41,6 +42,7 @@ FunctionPass *createVUSinkFieldsPass();
 void initializeVUAsmPrinterPass(PassRegistry &);
 void initializeVUDAGToDAGISelLegacyPass(PassRegistry &);
 void initializeVUDelaySlotFillerPass(PassRegistry &);
+void initializeVUFlagTestsPass(PassRegistry &);
 void initializeVUPacketizerPass(PassRegistry &);
 void initializeVUFoldQPass(PassRegistry &);
 void initializeVUInvariantFieldsPass(PassRegistry &);

@@ -356,8 +356,45 @@ bool VULowerMemory::lowerStore(StoreInst &SI) {
     }
     Quads[Sub / 16] = {B.CreateShuffleVector(V, Mask), FieldMask};
   } else {
+    // Fields that are only moved, extracts of one vector at constant
+    // indices, are a shuffle of its bits: MOVE or MR32, exact for every
+    // value, or nothing when they are in their fields already. Inserted as
+    // floats they would be FMAC operations, which make the bits of an integer
+    // (asfloat) that are a denormal 0.
+    MapVector<int64_t, std::pair<Value *, SmallVector<int, 4>>> Moves;
     for (unsigned I = 0; I != N; ++I) {
       int64_t Byte = Sub + 4 * I;
+      Value *E = T->isVectorTy() ? B.CreateExtractElement(V, I) : V;
+      auto *X = dyn_cast<ExtractElementInst>(E);
+      auto *K = X ? dyn_cast<ConstantInt>(X->getIndexOperand()) : nullptr;
+      auto *VT =
+          X ? dyn_cast<FixedVectorType>(X->getVectorOperandType()) : nullptr;
+      auto &[Src, Mask] = Moves[Byte / 16];
+      if (Mask.empty())
+        Mask.assign(4, -1);
+      if (!K || !VT || VT->getNumElements() != 4 ||
+          VT->getElementType()->getPrimitiveSizeInBits() != 32 ||
+          (Src && Src != X->getVectorOperand()))
+        Src = nullptr, Mask.clear();
+      else if (Mask.size() == 4)
+        Src = X->getVectorOperand(), Mask[Byte / 4 % 4] = K->getZExtValue();
+    }
+    Type *I4 = FixedVectorType::get(B.getInt32Ty(), 4);
+    for (auto &[Quad, M] : Moves) {
+      auto &[Src, Mask] = M;
+      if (!Src)
+        continue;
+      unsigned FieldMask = 0;
+      for (unsigned F = 0; F != 4; ++F)
+        if (Mask[F] >= 0)
+          FieldMask |= 8 >> F;
+      Quads[Quad] = {B.CreateShuffleVector(B.CreateBitCast(Src, I4), Mask),
+                     FieldMask};
+    }
+    for (unsigned I = 0; I != N; ++I) {
+      int64_t Byte = Sub + 4 * I;
+      if (Moves[Byte / 16].first)
+        continue;
       auto &[Q, Mask] = Quads[Byte / 16];
       if (!Q)
         Q = PoisonValue::get(QuadTy);

@@ -32,6 +32,7 @@
 #include "llvm/Analysis/LoopInfo.h"
 #include "llvm/Analysis/ScalarEvolution.h"
 #include "llvm/Analysis/ScalarEvolutionExpressions.h"
+#include "llvm/IR/Constants.h"
 #include "llvm/IR/DataLayout.h"
 #include "llvm/IR/Function.h"
 #include "llvm/IR/Instructions.h"
@@ -210,6 +211,25 @@ bool VULoopAliasScopes::processLoop(Loop &L, Function &F) {
         std::swap(R.Lo, R.Hi);
     } else if (!SE->isLoopInvariant(S, &L)) {
       return std::nullopt;
+    }
+    // An address that is a constant, inttoptr (c), is null + c: in the group
+    // of the others from null, such as null + 16 i.
+    auto *U = dyn_cast<SCEVUnknown>(SE->getPointerBase(R.Lo));
+    auto *CE = U ? dyn_cast<ConstantExpr>(U->getValue()) : nullptr;
+    auto *C = CE && CE->getOpcode() == Instruction::IntToPtr
+                  ? dyn_cast<ConstantInt>(CE->getOperand(0))
+                  : nullptr;
+    if (C) {
+      const SCEV *Null = SE->getSCEV(
+          ConstantPointerNull::get(cast<PointerType>(CE->getType())));
+      const SCEV *Off = SE->getConstant(DL.getIndexType(CE->getType()),
+                                        C->getValue().getZExtValue());
+      auto Rebase = [&](const SCEV *X) {
+        return SE->getAddExpr(Null,
+                              SE->getAddExpr(Off, SE->getMinusSCEV(X, U)));
+      };
+      R.Lo = Rebase(R.Lo);
+      R.Hi = Rebase(R.Hi);
     }
     return R;
   };

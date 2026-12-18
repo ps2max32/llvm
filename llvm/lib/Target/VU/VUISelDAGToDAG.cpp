@@ -71,6 +71,11 @@ void VUDAGToDAGISel::Select(SDNode *N) {
   case VUISD::ACCSUM:
     selectAccSum(N);
     return;
+  case VUISD::FLAG_SUB:
+    ReplaceNode(N, CurDAG->getMachineNode(VU::FLAG_SUB, SDLoc(N), MVT::i16,
+                                          MVT::v4f32,
+                                          SmallVector<SDValue, 5>(N->ops())));
+    return;
   case VUISD::BCAST:
     // Ones: MAXw d, vf0, vf0w
     if (auto *R = dyn_cast<RegisterSDNode>(N->getOperand(0));

@@ -13,6 +13,8 @@ declare void @llvm.vu.isw(i16, i16, i32)
 declare i16 @llvm.vu.ilw(i16, i32)
 declare void @llvm.vu.clip(<4 x float>, <4 x float>)
 declare i16 @llvm.vu.fcand(i32)
+declare i16 @llvm.vu.fcor(i32)
+declare i16 @llvm.vu.fcget()
 
 ; The test right after the CLIP waits 3 words.
 define void @test_after_clip() {
@@ -86,5 +88,32 @@ loop:
   %done = icmp eq i16 %i.next, %n
   br i1 %done, label %exit, label %loop
 exit:
+  ret void
+}
+
+; The other tests: FCOR is 1 when the flags and its mask together have every
+; bit set, FCGET reads the last two judgements.
+define void @fcor_fcget() {
+; CHECK-LABEL: fcor_fcget:
+; CHECK:       ; %bb.0:
+; CHECK-NEXT:    nop lq.xyzw vf1, 0(vi0)
+; CHECK-NEXT:    nop lq.xyzw vf2, 1(vi0)
+; CHECK-NEXT:    clipw.xyz vf1, vf2w nop
+; CHECK-NEXT:    nop nop
+; CHECK-NEXT:    nop nop
+; CHECK-NEXT:    nop nop
+; CHECK-NEXT:    nop fcor vi1, 16773054
+; CHECK-NEXT:    nop fcget vi2
+; CHECK-NEXT:    nop isw.x vi1, 2(vi0)
+; CHECK-NEXT:    nop isw.y vi2, 2(vi0)
+; CHECK-NEXT:    nop[e] nop
+; CHECK-NEXT:    nop nop
+  %v = call <4 x float> @llvm.vu.lq(i16 0)
+  %g = call <4 x float> @llvm.vu.lq(i16 1)
+  call void @llvm.vu.clip(<4 x float> %v, <4 x float> %g)
+  %all = call i16 @llvm.vu.fcor(i32 16773054)
+  %last = call i16 @llvm.vu.fcget()
+  call void @llvm.vu.isw(i16 %all, i16 2, i32 0)
+  call void @llvm.vu.isw(i16 %last, i16 2, i32 1)
   ret void
 }

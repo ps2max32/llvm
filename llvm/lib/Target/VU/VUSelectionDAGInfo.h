@@ -24,6 +24,8 @@ constexpr unsigned AccSumFull = 4;
 /// MULA and MADDA. a of the following terms is 1.0 in the fields of the
 /// result.
 constexpr unsigned AccSumAdd = 5;
+/// Added to the fields of a MERGE when they are the bits of integers.
+constexpr unsigned MergeBits = 16;
 } // namespace VUISD
 
 class VUSelectionDAGInfo : public SelectionDAGGenTargetInfo {
