@@ -109,6 +109,7 @@ class EntryLowering {
   unsigned RowSet = 0;
   GlobalVariable *Items = nullptr;
   SmallVector<GlobalVariable *, 4> Privates;
+  SmallVector<GlobalVariable *, 4> Consts; // constant tables (VUAS::Const)
   std::string Up, Prefix;
   bool Failed = false;
 
@@ -182,7 +183,7 @@ void EntryLowering::collectGlobals() {
   SmallVector<Constant *, 8> Used;
   for (GlobalVariable &GV : M.globals())
     if (GV.getAddressSpace() >= VUAS::Uniform &&
-        GV.getAddressSpace() <= VUAS::Private)
+        GV.getAddressSpace() <= VUAS::Const)
       Used.push_back(&GV);
   // Constant expressions on the globals become instructions in F, so that
   // each use can take the address that this pass computes.
@@ -190,7 +191,7 @@ void EntryLowering::collectGlobals() {
 
   for (GlobalVariable &GV : M.globals()) {
     unsigned AS = GV.getAddressSpace();
-    if (AS < VUAS::Uniform || AS > VUAS::Private || !usedInF(GV))
+    if (AS < VUAS::Uniform || AS > VUAS::Const || !usedInF(GV))
       continue;
     Slot S{&GV};
     std::string Name = GV.getName().str();
@@ -295,6 +296,9 @@ void EntryLowering::collectGlobals() {
       break;
     case VUAS::Private:
       Privates.push_back(&GV);
+      break;
+    case VUAS::Const:
+      Consts.push_back(&GV);
       break;
     }
   }
@@ -572,6 +576,16 @@ static uint32_t fillMask(unsigned Fill, unsigned RowFill) {
   return Cycle * 0x01010101u;
 }
 
+/// The HLSL name of a static, from clang's name for it (_ZL5norms: norms).
+static StringRef sourceName(StringRef S) {
+  if (S.consume_front("_ZL")) {
+    unsigned Len;
+    if (!S.consumeInteger(10, Len) && Len <= S.size())
+      return S.take_front(Len);
+  }
+  return S;
+}
+
 static std::string upper(StringRef S) {
   std::string R;
   for (char C : S)
@@ -596,6 +610,19 @@ bool EntryLowering::run(std::string &Header) {
     UniBytes = std::max(UniBytes, S.Offset + S.Bytes);
   uint64_t UniQW = (UniBytes + 15) / 16;
   uint64_t Spill = F.getFnAttributeAsParsedInteger("vu-spill-qw", 0);
+  // The constant tables, under the spills: the EE writes them once, from
+  // the header's CONST, before the program runs.
+  uint64_t ConstQW = 0;
+  for (GlobalVariable *GV : Consts)
+    ConstQW += DL.getTypeAllocSize(GV->getValueType()) / 16;
+  Attribute CPUAttr = F.getFnAttribute("target-cpu");
+  bool OnVU0 =
+      !Vertex && CPUAttr.isValid() && CPUAttr.getValueAsString() == "vu0";
+  uint64_t MemQW = OnVU0 ? 256 : 1024;
+  if (Spill + ConstQW >= MemQW)
+    error("the constant tables (" + Twine(ConstQW) + " quadwords) and " +
+          Twine(Spill) + " for spills do not fit data memory");
+  uint64_t ConstAt = MemQW - Spill - ConstQW;
 
   // The item index and count, used by the code.
   SmallVector<IntrinsicInst *, 4> IndexCalls, CountCalls;
@@ -705,12 +732,14 @@ bool EntryLowering::run(std::string &Header) {
     F.addFnAttr("target-cpu", "vu1");
     uint64_t NIn = Inputs.size(), NOut = Outputs.size();
     if (!Indexed) {
-      CtxAt = 1024 - Spill - NCtx * CtxQW;
+      CtxAt = ConstAt - NCtx * CtxQW;
       BufQW = F.getFnAttributeAsParsedInteger("vu-buffer-qw", CtxAt / 2);
       if (2 * BufQW > CtxAt)
         error("two buffers of " + Twine(BufQW) + " quadwords, " + Twine(NCtx) +
-              " contexts of " + Twine(CtxQW) + " and " + Twine(Spill) +
-              " for spills do not fit VU1 data memory");
+              " contexts of " + Twine(CtxQW) +
+              (ConstQW ? ", " + Twine(ConstQW) + " of constant tables"
+                       : Twine()) +
+              " and " + Twine(Spill) + " for spills do not fit VU1 data memory");
     } else if (F.hasFnAttribute("vu-buffer-qw")) {
       error("an indexed vertex program sizes its buffers itself");
     }
@@ -746,7 +775,7 @@ bool EntryLowering::run(std::string &Header) {
       MaxN = Indexed;
       uint64_t TabQW = MaxN * NOut;
       IdxAt = InAt + (MaxN + Align - 1) * NIn;
-      TabAt = 1024 - Spill - TabQW;
+      TabAt = ConstAt - TabQW;
       CtxAt = TabAt - NCtx * CtxQW;
       EmptyAt = CtxAt - 1;
       int64_t Room = int64_t(EmptyAt) - 1 - 2 * int64_t(IdxAt);
@@ -820,9 +849,19 @@ bool EntryLowering::run(std::string &Header) {
     }
     replaceGlobal(S.GV, qwPointer(B, S.GV, UniBase, S.Offset));
   }
+  // The constant tables: read only, as the uniforms.
+  uint64_t TableAt = ConstAt;
+  for (GlobalVariable *GV : Consts) {
+    collectAccesses(GV, F, InAccesses);
+    replaceGlobal(GV, qwPointer(B, GV, B.getInt16(TableAt)));
+    TableAt += DL.getTypeAllocSize(GV->getValueType()) / 16;
+  }
   for (Instruction *I : InAccesses)
     I->setMetadata("vu.uniform.load", MDNode::get(Ctx, {}));
   uint64_t DataQW = UniAt + UniQW;
+  if (ConstQW && !Vertex && !Memory && Items)
+    error("a compute program with items has no constant tables (read at "
+          "run-time indices); VU_MEMORY programs and vertex programs do");
   if (Items) {
     // A compute program reads and writes its items, and only reads the
     // uniforms (addAliasScopes).
@@ -1040,6 +1079,40 @@ bool EntryLowering::run(std::string &Header) {
     H << "#define " << P << "FORMAT 0x0C  /* UNPACK V4-32 */\n";
     H << "#define " << P << "DBUF 0  /* no double buffering */\n";
   }
+  if (Vertex || ConstQW) {
+    std::string Lo = StringRef(P).lower() + "const";
+    H << "#define " << P << "CONST_AT " << ConstAt
+      << "  /* the constant tables (static const arrays read at run-time "
+         "indices): CONST_QW quadwords from CONST, written before the "
+         "program runs */\n";
+    H << "#define " << P << "CONST_QW " << ConstQW << "\n";
+    uint64_t At = ConstAt;
+    for (GlobalVariable *GV : Consts) {
+      H << "#define " << P << upper(sourceName(GV->getName())) << " " << At
+        << "\n";
+      At += DL.getTypeAllocSize(GV->getValueType()) / 16;
+    }
+    if (ConstQW) {
+      H << "static const unsigned int " << Lo << "[" << 4 * ConstQW
+        << "] __attribute__((aligned(16), unused)) = {";
+      unsigned K = 0;
+      for (GlobalVariable *GV : Consts) {
+        auto *A = cast<ConstantArray>(GV->getInitializer());
+        for (Use &Q : A->operands())
+          for (unsigned L = 0; L != 4; ++L) {
+            auto *CI = cast<ConstantInt>(
+                cast<Constant>(Q.get())->getAggregateElement(L));
+            H << (K ? "," : "") << (K % 8 ? " " : "\n  ") << "0x"
+              << utohexstr(CI->getZExtValue(), /*LowerCase=*/true) << "u";
+            ++K;
+          }
+      }
+      H << "};\n";
+      H << "#define " << P << "CONST " << Lo << "\n";
+    } else {
+      H << "#define " << P << "CONST ((const unsigned int *)0)\n";
+    }
+  }
   if (Spill)
     H << "#define " << P << "SPILL_QW " << Spill
       << "  /* at the top of data memory */\n";
@@ -1084,7 +1157,7 @@ static bool lowerEntries(Module &M) {
   for (GlobalVariable &GV : make_early_inc_range(M.globals())) {
     GV.removeDeadConstantUsers();
     if (GV.use_empty() && GV.getAddressSpace() >= VUAS::Uniform &&
-        GV.getAddressSpace() <= VUAS::Private)
+        GV.getAddressSpace() <= VUAS::Const)
       GV.eraseFromParent();
   }
   for (Function &F : make_early_inc_range(M))

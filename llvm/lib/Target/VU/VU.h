@@ -71,6 +71,7 @@ enum : unsigned {
   Output = 3,
   Items = 4,
   Private = 5,
+  Const = 6, // constant tables (VUHLSLAdapter), written by the EE
 };
 } // namespace VUAS
 

@@ -186,12 +186,28 @@ static void diagnose(Instruction &I, const Twine &Msg) {
       DiagnosticInfoUnsupported(F, Msg, I.getDebugLoc(), DS_Error));
 }
 
-static bool normalizeConst(Address &A, Instruction &I) {
-  for (auto [V, Scale] : A.Terms)
+static bool normalizeConst(Address &A, Instruction &I, const DataLayout &DL) {
+  MapVector<Value *, int64_t> Terms;
+  for (auto [V, Scale] : A.Terms) {
+    if (!Scale)
+      continue;
+    // A term whose low bits are known to be 0 ((k << 4) & 16, InstCombine's
+    // form of (k & 1) * 16): the term shifted right, at a larger scale.
+    unsigned Need = 4 - std::min(4u, unsigned(llvm::countr_zero(
+                                         uint64_t(Scale))));
+    if (Need &&
+        computeKnownBits(V, DL, nullptr, &I).countMinTrailingZeros() >= Need) {
+      IRBuilder<> B(&I);
+      V = B.CreateAShr(V, Need, "", /*isExact=*/true);
+      Scale <<= Need;
+    }
     if (Scale % 16) {
       diagnose(I, "VU: memory access that is not by quadwords");
       return false;
     }
+    Terms[V] += Scale;
+  }
+  A.Terms = std::move(Terms);
   return true;
 }
 
@@ -208,7 +224,7 @@ bool VULowerMemory::lowerLoad(LoadInst &LI) {
     diagnose(LI, "VU: unsupported memory access");
     return false;
   }
-  if (!normalizeConst(A, LI))
+  if (!normalizeConst(A, LI, *DL))
     return false;
   IRBuilder<> B(&LI);
   // The constant split into whole quadwords and the byte in the quadword.
@@ -269,6 +285,33 @@ bool VULowerMemory::lowerLoad(LoadInst &LI) {
     diagnose(LI, "VU: unsupported load type");
     return false;
   }
+  // The low halves of fields of a loaded vector, read as <8 x i16> (asuint
+  // of a field of a float4 from memory, also used as floats): an ILW each,
+  // as above. The VU has no move from a VF field to a VI register.
+  if (Sub % 16 == 0)
+    for (User *U : make_early_inc_range(LI.users())) {
+      auto *BC = dyn_cast<BitCastInst>(U);
+      auto *BT = BC ? dyn_cast<FixedVectorType>(BC->getType()) : nullptr;
+      if (!BT || !BT->getElementType()->isIntegerTy(16))
+        continue;
+      for (User *BU : make_early_inc_range(BC->users())) {
+        auto *EE = dyn_cast<ExtractElementInst>(BU);
+        auto *Idx =
+            EE ? dyn_cast<ConstantInt>(EE->getIndexOperand()) : nullptr;
+        if (!Idx || Idx->getZExtValue() % 2 ||
+            Idx->getZExtValue() >= BT->getNumElements())
+          continue;
+        int64_t Byte = Sub + 2 * Idx->getZExtValue();
+        Value *C = B.CreateIntrinsic(
+            Intrinsic::vu_ilw, {},
+            {getQuadword(B, A, Byte / 16), B.getInt32(Byte / 4 % 4)});
+        copyAAMetadata(LI, C);
+        EE->replaceAllUsesWith(C);
+        EE->eraseFromParent();
+      }
+      if (BC->use_empty())
+        BC->eraseFromParent();
+    }
   auto [EltTy, N] = *Elts;
   Type *QuadTy = FixedVectorType::get(EltTy, 4);
   // One LQ for each quadword that holds an element.
@@ -313,7 +356,7 @@ bool VULowerMemory::lowerStore(StoreInst &SI) {
     diagnose(SI, "VU: unsupported memory access");
     return false;
   }
-  if (!normalizeConst(A, SI))
+  if (!normalizeConst(A, SI, *DL))
     return false;
   IRBuilder<> B(&SI);
   int64_t Sub = ((A.Const % 16) + 16) % 16;

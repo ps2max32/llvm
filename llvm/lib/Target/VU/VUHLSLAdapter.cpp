@@ -28,7 +28,9 @@
 //    register space 1 (vu.hlsli's VU_MEMORY) it is VU data memory itself,
 //    from quadword 0, and the program has no items;
 //  * static variables (10) that are written keep their value from item to
-//    item (as in C), others are constants;
+//    item (as in C), others are constants: a constant array read at run-time
+//    indices becomes a table in VU data memory (address space 6), one
+//    quadword per element, which the EE writes (VUEntryLowering's CONST);
 //  * the llvm.spv.* intrinsics become generic IR, llvm.matrix.multiply sums
 //    of products, and the convergence tokens go away;
 //  * calls to the functions that vu.hlsli declares without a body,
@@ -40,6 +42,7 @@
 #include "VU.h"
 #include "llvm/ADT/StringExtras.h"
 #include "llvm/ADT/StringSwitch.h"
+#include "llvm/Analysis/ConstantFolding.h"
 #include "llvm/Analysis/VectorUtils.h"
 #include "llvm/IR/DiagnosticInfo.h"
 #include "llvm/IR/IRBuilder.h"
@@ -49,7 +52,9 @@
 #include "llvm/IR/IntrinsicsSPIRV.h"
 #include "llvm/IR/IntrinsicsVU.h"
 #include "llvm/IR/Module.h"
+#include "llvm/IR/Operator.h"
 #include "llvm/IR/PassManager.h"
+#include "llvm/IR/ReplaceConstant.h"
 #include "llvm/Pass.h"
 #include "llvm/Support/CommandLine.h"
 #include "llvm/Support/MathExtras.h"
@@ -122,7 +127,8 @@ class Adapter {
   void dropConvergence();
   void lowerCBuffers(const DataLayout &SrcDL);
   void lowerInputsOutputs();
-  void lowerStatics();
+  void lowerStatics(const DataLayout &SrcDL);
+  void lowerConstTable(GlobalVariable &GV, const DataLayout &SrcDL);
   void lowerResources();
   void lowerIntrinsics();
   void lowerVUFunctions();
@@ -398,7 +404,164 @@ void Adapter::lowerInputsOutputs() {
   }
 }
 
-void Adapter::lowerStatics() {
+/// The elements of the constant \p C, an array of arrays ... of \p E.
+static bool flattenTable(Constant *C, Type *E, SmallVectorImpl<Constant *> &Out) {
+  if (C->getType() == E) {
+    Out.push_back(C);
+    return true;
+  }
+  auto *AT = dyn_cast<ArrayType>(C->getType());
+  if (!AT)
+    return false;
+  for (uint64_t I = 0; I != AT->getNumElements(); ++I)
+    if (!flattenTable(C->getAggregateElement(I), E, Out))
+      return false;
+  return true;
+}
+
+/// The 32 bits of field \p L of the table element \p C.
+static uint32_t tableBits(Constant *C, unsigned L) {
+  Constant *F = C->getType()->isVectorTy() ? C->getAggregateElement(L) : C;
+  if (!F || isa<UndefValue>(F))
+    return 0;
+  if (auto *CF = dyn_cast<ConstantFP>(F))
+    return uint32_t(CF->getValueAPF().bitcastToAPInt().getZExtValue());
+  if (auto *CI = dyn_cast<ConstantInt>(F))
+    return uint32_t(CI->getSExtValue());
+  return 0;
+}
+
+/// A constant array that the program reads at run-time indices: the VU
+/// loads quadwords only, so each element (a 32-bit scalar or a vector of up
+/// to four) gets a quadword of its own, in a new global in VUAS::Const that
+/// VUEntryLowering places in data memory. Byte offset e * size + f of the
+/// array becomes e * 16 + f; loads at constant offsets are folded.
+void Adapter::lowerConstTable(GlobalVariable &GV, const DataLayout &SrcDL) {
+  StringRef Name = GV.getName();
+  Type *E = GV.getValueType();
+  while (auto *AT = dyn_cast<ArrayType>(E))
+    E = AT->getElementType();
+  Type *S = E->getScalarType();
+  auto *VT = dyn_cast<FixedVectorType>(E);
+  if (!(S->isFloatTy() || S->isIntegerTy(32)) ||
+      (VT && VT->getNumElements() > 4) || !(VT || E == S)) {
+    error("static const " + Name +
+          ": a table read at run-time indices has elements of float or int, "
+          "or vectors of up to four");
+    return;
+  }
+  uint64_t ES = SrcDL.getTypeAllocSize(E);
+  unsigned BW = SrcDL.getIndexTypeSizeInBits(GV.getType());
+
+  convertUsersOfConstantsToInstructions({&GV});
+  SmallVector<LoadInst *, 8> Loads;
+  SmallVector<Value *, 8> Work{&GV};
+  while (!Work.empty()) {
+    Value *V = Work.pop_back_val();
+    for (User *U : V->users()) {
+      if (auto *LI = dyn_cast<LoadInst>(U)) {
+        Loads.push_back(LI);
+      } else if (isa<GetElementPtrInst>(U)) {
+        Work.push_back(U);
+      } else {
+        error("static const " + Name +
+              ": a table read at run-time indices is only read, through "
+              "array indices");
+        return;
+      }
+    }
+  }
+
+  SmallVector<Constant *, 64> Elems;
+  if (!flattenTable(GV.getInitializer(), E, Elems)) {
+    error("static const " + Name + ": an array of arrays of its elements");
+    return;
+  }
+  Type *I32 = Type::getInt32Ty(Ctx);
+  auto *QT = FixedVectorType::get(I32, 4);
+  SmallVector<Constant *, 64> QWs;
+  for (Constant *C : Elems) {
+    Constant *F[4];
+    for (unsigned L = 0; L != 4; ++L)
+      F[L] = ConstantInt::get(I32, L < (VT ? VT->getNumElements() : 1)
+                                       ? tableBits(C, L)
+                                       : 0);
+    QWs.push_back(ConstantVector::get(F));
+  }
+  auto *TT = ArrayType::get(QT, QWs.size());
+  auto *New = new GlobalVariable(
+      M, TT, /*isConstant=*/true, GlobalValue::InternalLinkage,
+      ConstantArray::get(TT, QWs), "", nullptr, GlobalValue::NotThreadLocal,
+      VUAS::Const);
+  New->setAlignment(Align(16));
+
+  const DataLayout &DL = M.getDataLayout();
+  Type *IdxTy = DL.getIndexType(New->getType());
+  for (LoadInst *LI : Loads) {
+    // The offset of the load: the sum of the GEPs to it.
+    SmallMapVector<Value *, APInt, 4> Vars;
+    APInt Off(BW, 0);
+    Value *P = LI->getPointerOperand();
+    bool OK = true;
+    while (P != &GV && OK) {
+      auto *GEP = cast<GEPOperator>(P);
+      OK = GEP->collectOffset(SrcDL, BW, Vars, Off);
+      P = GEP->getPointerOperand();
+    }
+    uint64_t Bytes = SrcDL.getTypeStoreSize(LI->getType());
+    int64_t C = Off.getSExtValue();
+    int64_t Elem = C >= 0 ? C / int64_t(ES) : -((-C + ES - 1) / ES);
+    int64_t Field = C - Elem * int64_t(ES);
+    for (auto &[V, Scale] : Vars)
+      OK &= Scale.srem(ES) == 0;
+    if (!OK || Field + Bytes > ES) {
+      error("static const " + Name +
+            ": a load that is not of one element of the table");
+      continue;
+    }
+    if (Vars.empty()) {
+      if (Constant *K = ConstantFoldLoadFromConst(GV.getInitializer(),
+                                                  LI->getType(), Off, SrcDL)) {
+        LI->replaceAllUsesWith(K);
+        continue;
+      }
+    }
+    IRBuilder<> B(LI);
+    Value *NewOff = ConstantInt::get(IdxTy, Elem * 16 + Field);
+    for (auto &[V, Scale] : Vars) {
+      int64_t K = Scale.sdiv(ES).getSExtValue() * 16;
+      NewOff = B.CreateAdd(
+          NewOff, B.CreateMul(B.CreateSExtOrTrunc(V, IdxTy),
+                              ConstantInt::get(IdxTy, K)));
+    }
+    LI->setOperand(0, B.CreatePtrAdd(New, NewOff));
+  }
+  if (Failed)
+    return;
+  for (LoadInst *LI : Loads)
+    if (LI->use_empty())
+      LI->eraseFromParent();
+  // The GEPs to the old global, now unused.
+  for (bool Changed = true; Changed;) {
+    Changed = false;
+    for (User *U : make_early_inc_range(GV.users()))
+      if (auto *I = dyn_cast<Instruction>(U)) {
+        Changed |= RecursivelyDeleteTriviallyDeadInstructions(I);
+      }
+  }
+  // Dead GEP chains below the first level.
+  for (Function &F : M)
+    for (Instruction &I : make_early_inc_range(instructions(F)))
+      if (isa<GetElementPtrInst>(&I) && I.use_empty())
+        I.eraseFromParent();
+  New->takeName(&GV);
+  if (GV.use_empty())
+    GV.eraseFromParent();
+  if (New->use_empty())
+    New->eraseFromParent();
+}
+
+void Adapter::lowerStatics(const DataLayout &SrcDL) {
   for (GlobalVariable &GV : make_early_inc_range(M.globals())) {
     if (GV.getAddressSpace() != SPVPrivate || GV.getName().starts_with("llvm."))
       continue;
@@ -406,8 +569,13 @@ void Adapter::lowerStatics() {
       auto *SI = dyn_cast<StoreInst>(U);
       return SI && SI->getPointerOperand() == &GV;
     });
-    if (!Written)
+    if (!Written) {
+      // A constant array that is still read after clang's folding.
+      if (GV.hasInitializer() && isa<ArrayType>(GV.getValueType()) &&
+          !GV.use_empty())
+        lowerConstTable(GV, SrcDL);
       continue;
+    }
     // A static that the program writes keeps its value from item to item.
     auto *New = new GlobalVariable(
         M, GV.getValueType(), /*isConstant=*/false,
@@ -907,7 +1075,7 @@ bool Adapter::run() {
   dropConvergence();
   lowerCBuffers(SrcDL);
   lowerInputsOutputs();
-  lowerStatics();
+  lowerStatics(SrcDL);
   lowerResources();
   lowerIntrinsics();
   lowerVUFunctions();
