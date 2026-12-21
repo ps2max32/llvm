@@ -4677,6 +4677,8 @@ MipsTargetLowering::getConstraintType(StringRef Constraint) const {
   //       jump. This will always be $25 for -mabicalls.
   // 'l' : The lo register. 1 word storage.
   // 'x' : The hilo register pair. Double word storage.
+  // 'C' : A coprocessor 2 register: a VU0 vector float
+  //       register ($vf1-$vf31) of the R5900.
   if (Constraint.size() == 1) {
     switch (Constraint[0]) {
       default : break;
@@ -4686,6 +4688,7 @@ MipsTargetLowering::getConstraintType(StringRef Constraint) const {
       case 'c':
       case 'l':
       case 'x':
+      case 'C':
         return C_RegisterClass;
       case 'R':
         return C_Memory;
@@ -4726,6 +4729,12 @@ MipsTargetLowering::getSingleConstraintMatchWeight(
         type->getPrimitiveSizeInBits().getFixedValue() == 128)
       weight = CW_Register;
     else if (type->isFloatTy())
+      weight = CW_Register;
+    break;
+  case 'C': // R5900 VU0 vector float register
+    if (Subtarget.hasVU0() && type->isVectorTy() &&
+        type->getScalarType()->isFloatTy() &&
+        type->getPrimitiveSizeInBits().getFixedValue() == 128)
       weight = CW_Register;
     break;
   case 'c': // $25 for indirect jumps
@@ -4789,6 +4798,21 @@ parseRegForInlineAsmConstraint(StringRef C, MVT VT) const {
   const TargetRegisterClass *RC;
   StringRef Prefix;
   unsigned long long Reg;
+
+  // The R5900's accumulators and the VU0 Q register have no number, and only
+  // a clobber list names them ($vu0acc, $vu0q and $fpuacc, as the ps2dev GCC
+  // port does). Each holds one value of the code around the inline asm at a
+  // time, so an asm that writes one has to say so.
+  if (Subtarget.isR5900()) {
+    if (C == "{$fpuacc}")
+      return std::make_pair((unsigned)Mips::FPU_ACC, &Mips::FPUACCRegClass);
+    if (Subtarget.hasVU0()) {
+      if (C == "{$vu0acc}")
+        return std::make_pair((unsigned)Mips::VU0ACC, &Mips::VU0ACCRCRegClass);
+      if (C == "{$vu0q}")
+        return std::make_pair((unsigned)Mips::VU0Q, &Mips::VU0QVRegClass);
+    }
+  }
 
   std::pair<bool, bool> R = parsePhysicalReg(C, Prefix, Reg);
 
@@ -4896,6 +4920,11 @@ MipsTargetLowering::getRegForInlineAsmConstraint(const TargetRegisterInfo *TRI,
           (VT == MVT::v4i32 || VT == MVT::v4f32 || VT == MVT::v8i16 ||
            VT == MVT::v16i8 || VT == MVT::i128))
         return std::make_pair(0U, &Mips::GPR128RegClass);
+      // This will generate an error message
+      return std::make_pair(0U, nullptr);
+    case 'C': // R5900 VU0 vector float register
+      if (Subtarget.hasVU0() && VT == MVT::v4f32)
+        return std::make_pair(0U, &Mips::VFRegsRegClass);
       // This will generate an error message
       return std::make_pair(0U, nullptr);
     case 'f': // FPU or MSA register

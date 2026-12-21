@@ -23,3 +23,57 @@ define <4 x float> @live_across(<4 x float> %a, <4 x float> %b) {
   %d = fadd <4 x float> %c, %c
   ret <4 x float> %d
 }
+
+; The VU0 accumulator ($vu0acc): the first product of a multiply-add is in
+; ACC, so an asm that writes ACC cannot come between VMULA and VMADD.
+define <4 x float> @acc_across(<4 x float> %a, <4 x float> %b, <4 x float> %c, <4 x float> %d) {
+; CHECK-LABEL: acc_across:
+; CHECK:       # %bb.0:
+; CHECK-NEXT:    #APP
+; CHECK-NEXT:    .set push
+; CHECK-NEXT:    .set at
+; CHECK-NEXT:    .set macro
+; CHECK-NEXT:    .set reorder
+; CHECK-EMPTY:
+; CHECK-NEXT:    vmula.xyzw $acc, $vf0, $vf0
+; CHECK-EMPTY:
+; CHECK-NEXT:    .set pop
+; CHECK-NEXT:    #NO_APP
+; CHECK-NEXT:    vmula.xyzw $acc, $vf12, $vf13
+; CHECK-NEXT:    jr $ra
+; CHECK-NEXT:    vmadd.xyzw $vf1, $vf14, $vf15
+  %m = fmul <4 x float> %a, %b
+  call void asm sideeffect "vmula.xyzw $$ACC, $$vf0, $$vf0", "~{$vu0acc}"()
+  %n = fmul <4 x float> %c, %d
+  %r = fadd <4 x float> %m, %n
+  ret <4 x float> %r
+}
+
+; The VU0 Q register ($vu0q): a quotient waits in Q for the instruction that
+; uses it, so an asm that divides cannot come between VDIV and VMULQ.
+define <4 x float> @q_across(<4 x float> %p, <4 x float> %s) {
+; CHECK-LABEL: q_across:
+; CHECK:       # %bb.0:
+; CHECK-NEXT:    #APP
+; CHECK-NEXT:    .set push
+; CHECK-NEXT:    .set at
+; CHECK-NEXT:    .set macro
+; CHECK-NEXT:    .set reorder
+; CHECK-EMPTY:
+; CHECK-NEXT:    vdiv $q, $vf0w, $vf0w
+; CHECK-NEXT:    vwaitq
+; CHECK-EMPTY:
+; CHECK-NEXT:    .set pop
+; CHECK-NEXT:    #NO_APP
+; CHECK-NEXT:    vdiv $Q, $vf0w, $vf12w
+; CHECK-NEXT:    vwaitq
+; CHECK-NEXT:    jr $ra
+; CHECK-NEXT:    vmulq.xyzw $vf1, $vf13, $Q
+  %w = extractelement <4 x float> %p, i32 3
+  %inv = fdiv float 1.000000e+00, %w
+  call void asm sideeffect "vdiv $$Q, $$vf0w, $$vf0w\0Avwaitq", "~{$vu0q}"()
+  %i = insertelement <4 x float> poison, float %inv, i32 0
+  %sp = shufflevector <4 x float> %i, <4 x float> poison, <4 x i32> zeroinitializer
+  %r = fmul <4 x float> %s, %sp
+  ret <4 x float> %r
+}

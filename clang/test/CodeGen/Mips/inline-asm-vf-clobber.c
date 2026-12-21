@@ -7,3 +7,10 @@
 // CHECK-LABEL: @start
 // CHECK: call void asm sideeffect "", "~{$vf1},~{$vf20},~{$vf31},~{memory}{{.*}}"()
 void start(void) { __asm__ volatile("" ::: "$vf1", "$vf20", "$vf31", "memory"); }
+
+// So can its accumulator and Q register, and the accumulator of the FPU: an
+// asm that writes one says so, as code around it may have a value there.
+
+// CHECK-LABEL: @accumulators
+// CHECK: call void asm sideeffect "", "~{$vu0acc},~{$vu0q},~{$fpuacc}{{.*}}"()
+void accumulators(void) { __asm__ volatile("" ::: "$vu0acc", "$vu0q", "$fpuacc"); }

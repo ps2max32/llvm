@@ -223,7 +223,10 @@ public:
         "$vf0", "$vf1", "$vf2", "$vf3", "$vf4", "$vf5", "$vf6", "$vf7", "$vf8",
         "$vf9", "$vf10", "$vf11", "$vf12", "$vf13", "$vf14", "$vf15", "$vf16",
         "$vf17", "$vf18", "$vf19", "$vf20", "$vf21", "$vf22", "$vf23", "$vf24",
-        "$vf25", "$vf26", "$vf27", "$vf28", "$vf29", "$vf30", "$vf31"};
+        "$vf25", "$vf26", "$vf27", "$vf28", "$vf29", "$vf30", "$vf31",
+        // R5900 accumulators and VU0 Q register, for clobber lists (the names
+        // of the ps2dev GCC port)
+        "$vu0acc", "$vu0q", "$fpuacc"};
     return llvm::ArrayRef(GCCRegNames);
   }
 
@@ -243,6 +246,9 @@ public:
     case 'f': // floating-point registers.
       Info.setAllowsRegister();
       return FloatABI != SoftFloat;
+    case 'C': // R5900 VU0 vector float registers.
+      Info.setAllowsRegister();
+      return HasVU0;
     case 'I': // Signed 16-bit constant
     case 'J': // Integer 0
     case 'K': // Unsigned 16-bit constant

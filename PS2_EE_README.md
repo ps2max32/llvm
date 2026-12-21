@@ -170,6 +170,32 @@ Note: R5900 FPU is single-precision only. Double-precision is NOT supported.
 
 Note: `$vf0` is a constant register with value `{0.0, 0.0, 0.0, 1.0}` (w=1.0) and cannot be modified.
 
+### Inline Assembly Operands and Clobbers
+
+| In `asm` | Means |
+|----------|-------|
+| constraint `"C"` | A VU0 vector float register (`$vf1-$vf31`) for a 4x32-bit float vector operand (`-mvu0`) |
+| clobber `"$vf0"`-`"$vf31"` | The asm overwrites that VF register |
+| clobber `"$vu0acc"` | The asm overwrites the VU0 accumulator (`VMULA`, `VOPMULA`, ...) |
+| clobber `"$vu0q"` | The asm overwrites the VU0 Q register (`VDIV`, `VSQRT`, `VRSQRT`) |
+| clobber `"$fpuacc"` | The asm overwrites the FPU accumulator (`MULA.S`, `ADDA.S`, ...) |
+
+The names are those of the ps2dev GCC port. Code around an asm can have a value
+in an accumulator or in Q (the first product of a multiply-add, a quotient that
+waits for its use), so an asm that writes one has to name it:
+
+```c
+typedef float v4sf __attribute__((vector_size(16)));
+
+static inline v4sf cross(v4sf a, v4sf b) {
+  v4sf r;
+  __asm__("vopmula.xyz $ACC, %1, %2\n"
+          "vopmsub.xyz %0, %2, %1"
+          : "=C"(r) : "C"(a), "C"(b) : "$vu0acc");
+  return r;
+}
+```
+
 ---
 
 ## Data Types
