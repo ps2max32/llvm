@@ -124,6 +124,12 @@ class Adapter {
   /// The outputs of a program with SV_Position, for lowerStandardOutputs.
   GlobalVariable *Position = nullptr;
   SmallVector<GlobalVariable *, 4> StandardOutputs;
+  /// vu.hlsli's clipper (VU_CLIP), of a program with standard outputs: the
+  /// program gets a variant that clips. The position before the division by w
+  /// and the store of XYZ2, for that variant.
+  Function *Clipper = nullptr;
+  Value *ClipP = nullptr;
+  StoreInst *ClipXYZ = nullptr;
 
   void error(const Twine &Msg) {
     if (Entry)
@@ -139,6 +145,7 @@ class Adapter {
   GlobalVariable *addUniform(StringRef Name, Type *T, uint64_t Offset);
   void lowerInputsOutputs();
   void lowerStandardOutputs();
+  void addClipVariant();
   void lowerStatics(const DataLayout &SrcDL);
   void lowerConstTable(GlobalVariable &GV, const DataLayout &SrcDL);
   void lowerResources();
@@ -596,7 +603,7 @@ void Adapter::lowerStandardOutputs() {
   B.setFastMathFlags(FMF);
 
   unsigned Order = 0;
-  auto Output = [&](Value *V, StringRef Reg) {
+  auto Output = [&](Value *V, StringRef Reg) -> StoreInst * {
     auto *New = new GlobalVariable(M, V->getType(), /*isConstant=*/false,
                                    GlobalValue::ExternalLinkage, nullptr,
                                    "gif_" + Reg, nullptr,
@@ -605,7 +612,7 @@ void Adapter::lowerStandardOutputs() {
                      MDNode::get(Ctx, {ConstantAsMetadata::get(ConstantInt::get(
                                            Type::getInt32Ty(Ctx), Order++)),
                                        MDString::get(Ctx, Reg)}));
-    B.CreateStore(V, New);
+    return B.CreateStore(V, New);
   };
 
   P = Viewport{B, B.CreateLoad(F4, Scale), B.CreateLoad(F4, Move)}.apply(P);
@@ -655,9 +662,10 @@ void Adapter::lowerStandardOutputs() {
     C = B.CreateFAdd(C, ConstantFP::get(F4, 12582912.0));
     Output(B.CreateBitCast(C, I4), "rgbaq");
   }
+  ClipP = P;
   P = B.CreateFMul(P, B.CreateVectorSplat(4, Q));
   P = B.CreateFMul(P, ConstantFP::get(F4, 16.0));
-  Output(B.CreateFPToSI(P, I4), "xyz2");
+  ClipXYZ = Output(B.CreateFPToSI(P, I4), "xyz2");
 
   StandardOutputs.push_back(Position);
   for (GlobalVariable *GV : StandardOutputs) {
@@ -667,6 +675,74 @@ void Adapter::lowerStandardOutputs() {
     RecursivelyDeleteTriviallyDeadInstructions(V);
     GV->eraseFromParent();
   }
+}
+
+/// The variant of a program with standard outputs that clips, <name>_clip: it
+/// leaves out (ADC) each triangle with a vertex outside the guard band or the
+/// depth range, and keeps the positions before the division by w; when it
+/// has left one out, VUEntryLowering calls the clipper after the batch.
+void Adapter::addClipVariant() {
+  // The clipper's memory: the planes, the corners, two polygons, a packet
+  // and its loop's counters.
+  constexpr unsigned ClipQW = 6 + 9 + 2 * 9 + 10 + 1;
+  // Half the range of the GS's coordinates (0 to 4096), less a margin.
+  constexpr double Guard = 2044.0, Middle = 2048.0;
+  Entry->addFnAttr("vu-clip-room", utostr(ClipQW));
+  ValueToValueMapTy VMap;
+  Function *F = CloneFunction(Entry, VMap);
+  F->setName(Entry->getName() + "_clip");
+  F->addFnAttr("vu-clipper", Clipper->getName());
+
+  auto *XYZ = cast<StoreInst>(VMap[ClipXYZ]);
+  Value *P = VMap[ClipP];
+  IRBuilder<> B(XYZ);
+  FastMathFlags FMF;
+  FMF.setFast();
+  B.setFastMathFlags(FMF);
+  auto *F4 = FixedVectorType::get(B.getFloatTy(), 4);
+  Type *I16 = B.getInt16Ty();
+  // The clip volume in the coordinates after the viewport, as -w .. w:
+  // p * scale + w * move. z is 0 .. w before the viewport.
+  auto Load = [&](StringRef Name) -> Value * {
+    return B.CreateLoad(F4, M.getNamedGlobal(Name));
+  };
+  Value *VS = Load("viewport_scale"), *VM = Load("viewport_move");
+  auto Const = [&](double V) { return ConstantFP::get(B.getFloatTy(), V); };
+  Value *RZ = B.CreateFDiv(Const(2.0), B.CreateExtractElement(VS, 2));
+  Value *MZ = B.CreateFSub(
+      Const(-1.0), B.CreateFMul(B.CreateExtractElement(VM, 2), RZ));
+  Constant *S = Const(1.0 / Guard), *O = Const(-Middle / Guard);
+  Value *Scale =
+      B.CreateInsertElement(ConstantVector::get({S, S, S, S}), RZ, 2);
+  Value *Move = B.CreateInsertElement(ConstantVector::get({O, O, O, O}), MZ, 2);
+  Value *V = B.CreateFAdd(
+      B.CreateFMul(P, Scale),
+      B.CreateFMul(B.CreateShuffleVector(P, {3, 3, 3, 3}), Move));
+  B.CreateIntrinsic(Intrinsic::vu_clip, {}, {V, P});
+  // 1 when one of the last three vertices is outside. Of w the GS reads bit
+  // 15: 0x7fff or 0x8000.
+  Value *Out = B.CreateIntrinsic(I16, Intrinsic::vu_fcand,
+                                 {B.getInt32(0x3FFFF)});
+  Value *W = B.CreateZExt(B.CreateNUWAdd(Out, B.getInt16(0x7FFF)),
+                          B.getInt32Ty());
+  XYZ->setOperand(0, B.CreateInsertElement(XYZ->getValueOperand(), W, 3));
+  auto *Any = new GlobalVariable(M, I16, /*isConstant=*/false,
+                                 GlobalValue::InternalLinkage,
+                                 ConstantInt::get(I16, 0), "vu.clip.any",
+                                 nullptr, GlobalValue::NotThreadLocal,
+                                 VUAS::Private);
+  Any->setMetadata("vu.carry", MDNode::get(Ctx, {}));
+  Any->setMetadata("vu.clip.any", MDNode::get(Ctx, {}));
+  B.CreateStore(B.CreateOr(B.CreateLoad(I16, Any), Out), Any);
+  auto *Pos = new GlobalVariable(M, F4, /*isConstant=*/false,
+                                 GlobalValue::ExternalLinkage, nullptr,
+                                 "vu.clip.pos", nullptr,
+                                 GlobalValue::NotThreadLocal, VUAS::Output);
+  Pos->setMetadata("vu.output",
+                   MDNode::get(Ctx, {ConstantAsMetadata::get(ConstantInt::get(
+                                         Type::getInt32Ty(Ctx), 0)),
+                                     MDString::get(Ctx, "clip")}));
+  B.CreateStore(P, Pos);
 }
 
 /// The elements of the constant \p C, an array of arrays ... of \p E.
@@ -1198,11 +1274,13 @@ void Adapter::lowerVUFunctions() {
   for (bool Changed = true; Changed;) {
     Changed = false;
     SmallVector<CallBase *, 8> Calls;
-    for (Instruction &I : instructions(*Entry))
-      if (auto *CB = dyn_cast<CallBase>(&I))
-        if (Function *Callee = CB->getCalledFunction();
-            Callee && !Callee->isDeclaration())
-          Calls.push_back(CB);
+    for (Function *F : {Entry, Clipper})
+      if (F)
+        for (Instruction &I : instructions(F))
+          if (auto *CB = dyn_cast<CallBase>(&I))
+            if (Function *Callee = CB->getCalledFunction();
+                Callee && !Callee->isDeclaration())
+              Calls.push_back(CB);
     for (CallBase *CB : Calls) {
       InlineFunctionInfo IFI;
       Changed |= InlineFunction(*CB, IFI).isSuccess();
@@ -1214,8 +1292,10 @@ void Adapter::lowerVUFunctions() {
       continue;
     for (User *U : make_early_inc_range(F.users())) {
       auto *CI = dyn_cast<CallInst>(U);
-      if (!CI || CI->getCalledFunction() != &F || CI->getFunction() != Entry)
+      if (!CI || CI->getCalledFunction() != &F ||
+          (CI->getFunction() != Entry && CI->getFunction() != Clipper))
         continue;
+      bool InClipper = CI->getFunction() == Clipper;
       IRBuilder<> B(CI);
       Type *F4 = FixedVectorType::get(B.getFloatTy(), 4);
       // A float vector of 1 to 4 fields as the fields of a VU vector.
@@ -1229,7 +1309,19 @@ void Adapter::lowerVUFunctions() {
         return B.CreateShuffleVector(V, Mask);
       };
       Value *R = nullptr;
-      if (Name == "clip" && CI->arg_size() == 2) {
+      if (InClipper && (Name == "lq" || Name == "sq")) {
+        // A quadword of VU data memory, by its number, for the clipper: a
+        // plain load or store, which VULowerMemory makes LQ, SQ or ILW of.
+        bool Load = Name == "lq";
+        Value *At = B.CreateZExtOrTrunc(CI->getArgOperand(Load ? 0 : 1),
+                                        B.getInt16Ty());
+        Value *Ptr =
+            B.CreateIntToPtr(B.CreateShl(At, 4), PointerType::get(Ctx, 0));
+        if (Load)
+          R = B.CreateLoad(F4, Ptr);
+        else
+          B.CreateStore(CI->getArgOperand(0), Ptr);
+      } else if (Name == "clip" && CI->arg_size() == 2) {
         // clip(float3 v, float w): w is read from field w.
         B.CreateIntrinsic(
             Intrinsic::vu_clip, {},
@@ -1277,7 +1369,7 @@ void Adapter::lowerVUFunctions() {
             B.CreateIntrinsic(B.getInt16Ty(), Intrinsic::vu_fcget, {}),
             CI->getType());
       } else if (Intrinsic::ID ID = getControlIntrinsic(Name, CI->arg_size())) {
-        if (Vertex) {
+        if (Vertex && !InClipper) {
           error("vu::" + Name +
                 ": a vertex program's buffers and GIF packets " +
                 "are made by the compiler");
@@ -1337,6 +1429,11 @@ bool Adapter::run() {
   M.setTargetTriple(Triple("vu"));
   M.setDataLayout(Triple("vu").computeDataLayout());
 
+  if (Vertex && !Indexed)
+    for (Function &F : M)
+      if (!F.isDeclaration() && F.getName().starts_with("_ZN2vu12__clip_batchE"))
+        Clipper = &F;
+
   dropConvergence();
   lowerCBuffers(SrcDL);
   lowerInputsOutputs();
@@ -1371,6 +1468,8 @@ bool Adapter::run() {
     if (!CPU.empty())
       F.addFnAttr("target-cpu", CPU);
   }
+  if (Clipper && ClipXYZ && !Failed)
+    addClipVariant();
   // clang's helpers (handles, strings) that are left.
   for (GlobalVariable &GV : make_early_inc_range(M.globals())) {
     GV.removeDeadConstantUsers();

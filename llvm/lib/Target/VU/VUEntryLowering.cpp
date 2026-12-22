@@ -110,6 +110,8 @@ class EntryLowering {
   GlobalVariable *Items = nullptr;
   SmallVector<GlobalVariable *, 4> Privates;
   SmallVector<GlobalVariable *, 4> Consts; // constant tables (VUAS::Const)
+  GlobalVariable *ClipPos = nullptr; // the position that the clipper cuts
+  GlobalVariable *ClipAny = nullptr; // set when a triangle has to be cut
   std::string Up, Prefix;
   bool Failed = false;
 
@@ -120,6 +122,9 @@ class EntryLowering {
   void inlineCalls();
   void collectGlobals();
   bool usedInF(GlobalVariable &GV);
+  void buildClip(IRBuilder<> &B, Function *Clipper, Value *Top, Value *Count,
+                 Value *Out, Value *InAt, uint64_t ClipAt, uint64_t EmptyAt,
+                 uint64_t TagAt);
   Value *qwPointer(IRBuilder<> &B, GlobalVariable *GV, Value *QW,
                    uint64_t ByteOffset = 0);
   void replaceGlobal(GlobalVariable *GV, Value *Ptr);
@@ -134,6 +139,8 @@ public:
       : M(M), F(F), Ctx(M.getContext()), DL(M.getDataLayout()), Vertex(Vertex) {
   }
   bool run(std::string &Header);
+  /// The place of everything in data memory, to compare two variants.
+  std::string Layout;
   bool failed() const { return Failed; }
 };
 } // namespace
@@ -220,6 +227,10 @@ void EntryLowering::collectGlobals() {
       }
       S.Order = *Order;
       S.Kind = Kind;
+      if (AS == VUAS::Output && Kind == "clip") {
+        ClipPos = &GV;
+        continue;
+      }
       if (AS == VUAS::Input) {
         StringRef K = Kind;
         // _f<n>: the fields that the format does not give are n.
@@ -295,6 +306,8 @@ void EntryLowering::collectGlobals() {
       Items = &GV;
       break;
     case VUAS::Private:
+      if (GV.getMetadata("vu.clip.any"))
+        ClipAny = &GV;
       Privates.push_back(&GV);
       break;
     case VUAS::Const:
@@ -322,20 +335,23 @@ Value *EntryLowering::qwPointer(IRBuilder<> &B, GlobalVariable *GV, Value *QW,
 
 /// The loads and stores through \p Old (also through casts and address
 /// arithmetic) go through \p New, which may be in another address space.
-static void retargetPointer(Value *Old, Value *New) {
+static void retargetPointer(Value *Old, Value *New, const Function &F) {
   for (Use &U : make_early_inc_range(Old->uses())) {
     User *Usr = U.getUser();
+    // A global may be used by another entry of the module, too.
+    if (auto *I = dyn_cast<Instruction>(Usr); !I || I->getFunction() != &F)
+      continue;
     if (isa<LoadInst>(Usr) || (isa<StoreInst>(Usr) && U.getOperandNo() == 1)) {
       U.set(New);
     } else if (auto *C = dyn_cast<AddrSpaceCastInst>(Usr)) {
-      retargetPointer(C, New);
+      retargetPointer(C, New, F);
       if (C->use_empty())
         C->eraseFromParent();
     } else if (auto *G = dyn_cast<GetElementPtrInst>(Usr)) {
       IRBuilder<> B(G);
       SmallVector<Value *, 4> Idx(G->indices());
       Value *NG = B.CreateGEP(G->getSourceElementType(), New, Idx);
-      retargetPointer(G, NG);
+      retargetPointer(G, NG, F);
       if (G->use_empty())
         G->eraseFromParent();
     }
@@ -562,6 +578,66 @@ void EntryLowering::buildGather(IRBuilder<> &B, Value *Top, Value *Out,
   B.SetInsertPoint(Kick);
 }
 
+/// After the packet of a batch has been kicked: when the loop left a triangle
+/// out because a vertex of it is outside the clip volume, the clipper
+/// (vu.hlsli's vu::__clip_batch) cuts such triangles and sends what is left
+/// of them. \p B is at the end of the batch and is left behind the clipper.
+void EntryLowering::buildClip(IRBuilder<> &B, Function *Clipper, Value *Top,
+                              Value *Count, Value *Out, Value *InAt,
+                              uint64_t ClipAt, uint64_t EmptyAt,
+                              uint64_t TagAt) {
+  AllocaInst *Any = nullptr;
+  for (Instruction &I : F.getEntryBlock())
+    if (auto *AI = dyn_cast<AllocaInst>(&I);
+        AI && ClipAny && AI->getName().starts_with(ClipAny->getName()))
+      Any = AI;
+  uint64_t View = 0;
+  bool HasView = false;
+  for (const Slot &S : Uniforms)
+    if (S.GV->getName() == "viewport_scale")
+      View = S.Offset / 16, HasView = true;
+  if (!Clipper || Clipper->arg_size() != 11 || !ClipPos || !Any || !HasView) {
+    error("a variant that clips without its clipper or position");
+    return;
+  }
+  // The outputs in front of XYZ2: 1 ST, 2 RGBAQ.
+  unsigned Regs = 0;
+  for (const Slot &S : Outputs)
+    Regs |= S.Kind == "st" ? 1 : S.Kind == "rgbaq" ? 2 : 0;
+  BasicBlock *Cut = BasicBlock::Create(Ctx, "vu.clip", &F);
+  BasicBlock *End = BasicBlock::Create(Ctx, "vu.end", &F);
+  Value *A = B.CreateLoad(ClipAny->getValueType(), Any, "clip.any");
+  B.CreateCondBr(B.CreateICmpNE(A, ConstantInt::get(A->getType(), 0)), Cut,
+                 End);
+  B.SetInsertPoint(Cut);
+  Value *Ctx = B.CreateIntrinsic(Intrinsic::vu_xitop, {}, {}, nullptr, "ctx");
+  auto Add = [&](Value *V, uint64_t K) {
+    return B.CreateAdd(V, B.getInt16(K));
+  };
+  Value *Args[] = {Count,
+                   Add(Out, 1),
+                   B.getInt16(Outputs.size()),
+                   B.CreateAdd(Top, InAt),
+                   B.getInt16(Inputs.size()),
+                   B.getInt16(Regs),
+                   Ctx,
+                   Add(Ctx, TagAt),
+                   Add(Ctx, 1 + View),
+                   B.getInt16(ClipAt),
+                   B.getInt16(EmptyAt)};
+  SmallVector<Value *, 11> Wide;
+  for (auto [V, P] : zip(Args, Clipper->args()))
+    Wide.push_back(B.CreateZExtOrTrunc(V, P.getType()));
+  CallInst *Call = B.CreateCall(Clipper, Wide);
+  Call->setCallingConv(Clipper->getCallingConv());
+  B.CreateBr(End);
+  B.SetInsertPoint(End);
+  InlineFunctionInfo IFI;
+  if (!InlineFunction(*Call, IFI).isSuccess())
+    error("the clipper cannot be inlined");
+  inlineCalls();
+}
+
 /// The STMASK word that fills fields \p Fill from COL (binary 10 in each
 /// write cycle), fields \p RowFill from ROW (01), and writes the others from
 /// the data (00).
@@ -688,7 +764,7 @@ bool EntryLowering::run(std::string &Header) {
     Allocas.push_back(AI);
     // The alloca is in address space 0: the accesses are retargeted (the
     // other functions are inlined).
-    retargetPointer(GV, AI);
+    retargetPointer(GV, AI, F);
     if (GV->getMetadata("vu.carry") || !PerItem) {
       if (GV->hasInitializer())
         SB.CreateStore(GV->getInitializer(), AI);
@@ -712,6 +788,15 @@ bool EntryLowering::run(std::string &Header) {
   uint64_t NCtx =
       Vertex ? F.getFnAttributeAsParsedInteger("vu-contexts", 2) : 0;
   uint64_t CtxQW = 1 + UniQW, CtxAt = 0;
+  // A program with a variant that clips ("vu-clip-room", on both variants, so
+  // that they have one layout): the context also has the GIF tag of a single
+  // triangle, after the uniforms, and under the constant tables are the
+  // clipper's memory and an empty GIF tag.
+  uint64_t ClipQW =
+      Vertex ? F.getFnAttributeAsParsedInteger("vu-clip-room", 0) : 0;
+  uint64_t ClipAt = 0;
+  if (ClipQW)
+    ++CtxQW;
   if (Vertex && NCtx != 1 && NCtx != 2)
     error("a vertex program has one or two contexts");
   // The quadword in front of the inputs: the counts.
@@ -732,7 +817,9 @@ bool EntryLowering::run(std::string &Header) {
     F.addFnAttr("target-cpu", "vu1");
     uint64_t NIn = Inputs.size(), NOut = Outputs.size();
     if (!Indexed) {
-      CtxAt = ConstAt - NCtx * CtxQW;
+      ClipAt = ConstAt - ClipQW;
+      EmptyAt = ClipAt - 1;
+      CtxAt = (ClipQW ? EmptyAt : ConstAt) - NCtx * CtxQW;
       BufQW = F.getFnAttributeAsParsedInteger("vu-buffer-qw", CtxAt / 2);
       if (2 * BufQW > CtxAt)
         error("two buffers of " + Twine(BufQW) + " quadwords, " + Twine(NCtx) +
@@ -740,6 +827,8 @@ bool EntryLowering::run(std::string &Header) {
               (ConstQW ? ", " + Twine(ConstQW) + " of constant tables"
                        : Twine()) +
               " and " + Twine(Spill) + " for spills do not fit VU1 data memory");
+    } else if (ClipQW) {
+      error("an indexed vertex program has no variant that clips");
     } else if (F.hasFnAttribute("vu-buffer-qw")) {
       error("an indexed vertex program sizes its buffers itself");
     }
@@ -914,6 +1003,10 @@ bool EntryLowering::run(std::string &Header) {
         replaceGlobal(S.GV,
                       qwPointer(B, S.GV, B.CreateAdd(POut, B.getInt16(K))));
       }
+      // In place of the vertex's first input. It is not in the alias scopes:
+      // the store stays behind the load of that input.
+      if (ClipPos)
+        replaceGlobal(ClipPos, qwPointer(B, ClipPos, PIn));
     }
     B.CreateBr(Body);
     for (IntrinsicInst *II : IndexCalls) {
@@ -963,6 +1056,9 @@ bool EntryLowering::run(std::string &Header) {
     if (Vertex) {
       // The batch ends; MSCNT starts the next one.
       B.CreateIntrinsic(Intrinsic::vu_xgkick, {}, {Out});
+      if (Attribute A = F.getFnAttribute("vu-clipper"); A.isValid())
+        buildClip(B, M.getFunction(A.getValueAsString()), Top, Count, Out,
+                  B.getInt16(InAt), ClipAt, EmptyAt, 1 + UniQW);
       B.CreateIntrinsic(Intrinsic::vu_yield, ArrayRef<Type *>(),
                         ArrayRef<Value *>());
       B.CreateBr(Start);
@@ -996,6 +1092,12 @@ bool EntryLowering::run(std::string &Header) {
       Phi->moveBefore(Phi->getParent()->begin());
   }
 
+  // The layout, for the check that the variants of a program agree.
+  raw_string_ostream(Layout) << BufQW << ' ' << CtxAt << ' ' << CtxQW << ' '
+                             << NCtx << ' ' << MaxN << ' ' << InAt << ' '
+                             << OutAt << ' ' << UniQW << ' ' << ConstAt << ' '
+                             << Inputs.size() << ' ' << Outputs.size();
+
   // The layout for the EE.
   H << "/* " << (Vertex ? "vertex program " : "compute program ") << F.getName()
     << ": VU data memory layout, in quadwords */\n";
@@ -1026,6 +1128,14 @@ bool EntryLowering::run(std::string &Header) {
       << "  /* contexts (1: a FLUSHE before writing it) */\n";
     H << "#define " << P << "ITEM_QW " << Inputs.size()
       << "  /* quadwords per vertex in */\n";
+    if (ClipQW) {
+      H << "#define " << P << "CLIP_ENTRY 2  /* the variant that clips; ENTRY "
+        << "does not */\n";
+      H << "#define " << P << "CLIP_TAG " << 1 + UniQW
+        << "  /* in the context: the GIF tag of one triangle */\n";
+      H << "#define " << P << "EMPTY_AT " << EmptyAt
+        << "  /* an empty GIF tag, written by the program */\n";
+    }
     H << "#define " << P << "OUT_QW " << Outputs.size()
       << "  /* GIF registers per vertex */\n";
     H << "#define " << P << "MAX_N " << MaxN << "  /* vertices per batch */\n";
@@ -1127,7 +1237,8 @@ bool EntryLowering::run(std::string &Header) {
 static bool lowerEntries(Module &M) {
   std::string Header;
   bool Changed = false;
-  unsigned NumEntries = 0;
+  SmallVector<Function *, 2> Entries;
+  std::string FirstLayout;
   for (Function &F : M) {
     Attribute A = F.getFnAttribute("vu-entry");
     if (!A.isValid() || F.isDeclaration())
@@ -1138,11 +1249,21 @@ static bool lowerEntries(Module &M) {
           F, "VU: \"vu-entry\" is \"vertex\" or \"compute\""));
       continue;
     }
-    if (++NumEntries > 1)
+    // One program per module, which may have a second entry, its variant that
+    // clips ("vu-clipper"): the same shader, uniforms and layout.
+    bool Clips = F.hasFnAttribute("vu-clipper");
+    if (Entries.size() != (Clips ? 1 : 0))
       M.getContext().diagnose(
           DiagnosticInfoUnsupported(F, "VU: one entry function per module"));
+    Entries.push_back(&F);
     EntryLowering L(M, F, Kind == "vertex");
-    Changed |= L.run(Header);
+    std::string Unused;
+    Changed |= L.run(Clips ? Unused : Header);
+    if (!Clips)
+      FirstLayout = L.Layout;
+    else if (!L.failed() && L.Layout != FirstLayout)
+      M.getContext().diagnose(DiagnosticInfoUnsupported(
+          F, "VU: the variant that clips has another layout"));
     // A program with errors is not compiled: what is left of it has
     // accesses that the later passes do not take.
     if (L.failed()) {
@@ -1153,6 +1274,19 @@ static bool lowerEntries(Module &M) {
   }
   if (!Changed)
     return false;
+  // The code starts with a jump to each entry: entry k is at address 2 k. The
+  // entries are local symbols, so that the assembler resolves the jumps.
+  if (Entries.size() > 1) {
+    for (Function *F : Entries) {
+      F->setLinkage(GlobalValue::InternalLinkage);
+      F->setVisibility(GlobalValue::DefaultVisibility);
+      appendToUsed(M, {F});
+    }
+    std::string Table = "\t.section .vutext,\"ax\",@progbits\n";
+    for (Function *F : Entries)
+      Table += ("\tnop\tb " + F->getName() + "\n\tnop\tnop\n").str();
+    M.appendModuleInlineAsm(Table);
+  }
   // The globals are gone, and so are the functions that were inlined.
   for (GlobalVariable &GV : make_early_inc_range(M.globals())) {
     GV.removeDeadConstantUsers();

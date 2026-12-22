@@ -238,6 +238,19 @@ in GS pixels and 1/16 of a Z value, with w 1 and 0; the colour times 128
 uniform vectors times scalars, as `mul(m, v)` is, the viewport goes to the
 uniform vectors, once per draw. Nothing is clipped. Any other output is an error.
 
+**The variant that clips.** When the module has vu.hlsli's clipper
+(`vu::__clip_batch`, with `VU_CLIP` defined), a program with standard outputs that
+is not indexed gets a second entry, `<name>_clip`, with the same uniforms and
+layout. The adapter clones the entry and adds to the clone: CLIPw of the
+position against the guard band and the depth range, ADC for a triangle with a
+vertex outside, the position before the division (output kind `clip`, stored in
+place of the vertex's first input), and a carried flag (`!vu.clip.any`). Both
+have `"vu-clip-room"="<quadwords>"`, the clone also `"vu-clipper"="<function>"`,
+which `VUEntryLowering` calls after the batch's XGKICK when the flag is set. The
+code starts with a jump to each entry: `ENTRY` 0, `CLIP_ENTRY` 2. In a context,
+quadword `CLIP_TAG` after the uniforms is the GIF tag of one triangle; the
+clipper's memory and an empty tag (`EMPTY_AT`) are under the constant tables.
+
 After the entry lowering, `VUNarrowInt` does scalar integer operations wider
 than 16 bits in 16 bits (the VI registers), and `VULowerMemory` makes the
 loads and stores quadword accesses.
