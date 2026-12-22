@@ -23,6 +23,10 @@
 //  * outputs (8) with a GIF_<register> semantic (GIF_XYZ2, or GIF_XYZF2_A
 //    and GIF_XYZF2_B for two of one register) become the GIF registers, in
 //    the order of their locations;
+//  * or the outputs are the standard ones, SV_Position (clip space), COLOR0
+//    and TEXCOORD0: the adapter adds what a GPU does after a vertex shader, the
+//    division by w, the viewport (two uniforms after the program's) and the
+//    GIF formats, as ST, RGBAQ and XYZ2;
 //  * the one structured buffer of a compute program becomes its items,
 //    GetDimensions the item count and SV_DispatchThreadID the item index; in
 //    register space 1 (vu.hlsli's VU_MEMORY) it is VU data memory itself,
@@ -43,6 +47,7 @@
 #include "llvm/ADT/StringExtras.h"
 #include "llvm/ADT/StringSwitch.h"
 #include "llvm/Analysis/ConstantFolding.h"
+#include "llvm/Analysis/ValueTracking.h"
 #include "llvm/Analysis/VectorUtils.h"
 #include "llvm/IR/DiagnosticInfo.h"
 #include "llvm/IR/IRBuilder.h"
@@ -114,6 +119,11 @@ class Adapter {
   Function *Entry = nullptr;
   bool Vertex = false;
   bool Failed = false;
+  /// Bytes of the cbuffers' uniforms.
+  uint64_t UniformEnd = 0;
+  /// The outputs of a program with SV_Position, for lowerStandardOutputs.
+  GlobalVariable *Position = nullptr;
+  SmallVector<GlobalVariable *, 4> StandardOutputs;
 
   void error(const Twine &Msg) {
     if (Entry)
@@ -126,7 +136,9 @@ class Adapter {
   void replaceGlobalBy(GlobalVariable *Old, GlobalVariable *New);
   void dropConvergence();
   void lowerCBuffers(const DataLayout &SrcDL);
+  GlobalVariable *addUniform(StringRef Name, Type *T, uint64_t Offset);
   void lowerInputsOutputs();
+  void lowerStandardOutputs();
   void lowerStatics(const DataLayout &SrcDL);
   void lowerConstTable(GlobalVariable &GV, const DataLayout &SrcDL);
   void lowerResources();
@@ -203,6 +215,17 @@ static StructType *getCBufferLayout(Type *T) {
   return dyn_cast<StructType>(TT->getTypeParameter(0));
 }
 
+/// A uniform at byte \p Offset.
+GlobalVariable *Adapter::addUniform(StringRef Name, Type *T, uint64_t Offset) {
+  auto *New = new GlobalVariable(
+      M, T, /*isConstant=*/false, GlobalValue::ExternalLinkage, nullptr, Name,
+      nullptr, GlobalValue::NotThreadLocal, VUAS::Uniform);
+  New->setMetadata("vu.uniform",
+                   MDNode::get(Ctx, ConstantAsMetadata::get(ConstantInt::get(
+                                        Type::getInt32Ty(Ctx), Offset))));
+  return New;
+}
+
 void Adapter::lowerCBuffers(const DataLayout &SrcDL) {
   NamedMDNode *CBs = M.getNamedMetadata("hlsl.cbs");
   if (!CBs)
@@ -234,14 +257,8 @@ void Adapter::lowerCBuffers(const DataLayout &SrcDL) {
         if (auto *VM =
                 dyn_cast_or_null<ValueAsMetadata>(CB->getOperand(Member).get()))
           if (auto *GV = dyn_cast<GlobalVariable>(VM->getValue())) {
-            auto *New = new GlobalVariable(
-                M, GV->getValueType(), /*isConstant=*/false,
-                GlobalValue::ExternalLinkage, nullptr, "", nullptr,
-                GlobalValue::NotThreadLocal, VUAS::Uniform);
-            New->setMetadata(
-                "vu.uniform",
-                MDNode::get(Ctx, ConstantAsMetadata::get(ConstantInt::get(
-                                     Type::getInt32Ty(Ctx), Base + Offset))));
+            GlobalVariable *New =
+                addUniform("", GV->getValueType(), Base + Offset);
             replaceGlobalBy(GV, New);
           }
       ++Member;
@@ -257,6 +274,7 @@ void Adapter::lowerCBuffers(const DataLayout &SrcDL) {
         RecursivelyDeleteTriviallyDeadInstructions(V);
       }
   }
+  UniformEnd = Base;
   CBs->eraseFromParent();
 }
 
@@ -319,11 +337,21 @@ static bool isGifRegister(StringRef Name) {
 }
 
 void Adapter::lowerInputsOutputs() {
+  // With SV_Position the outputs are the standard ones.
+  for (GlobalVariable &GV : M.globals())
+    if (Vertex && GV.getAddressSpace() == SPVOutput &&
+        getDecoration(&GV, DecBuiltIn) == BuiltInPosition)
+      Position = &GV;
   for (GlobalVariable &GV : make_early_inc_range(M.globals())) {
     unsigned AS = GV.getAddressSpace();
     if (AS != SPVInput && AS != SPVOutput)
       continue;
     std::string Name = GV.getName().str();
+    if (Position && AS == SPVOutput) {
+      if (&GV != Position)
+        StandardOutputs.push_back(&GV);
+      continue;
+    }
     if (std::optional<unsigned> B = getDecoration(&GV, DecBuiltIn)) {
       if (AS == SPVInput && *B == BuiltInVertexIndex) {
         // SV_VertexID: the index of the vertex in the batch.
@@ -339,11 +367,7 @@ void Adapter::lowerInputsOutputs() {
           GV.eraseFromParent();
         continue;
       }
-      error(Twine(*B == BuiltInPosition
-                      ? "SV_Position: a VU vertex program writes GIF registers "
-                        "(GIF_XYZ2, GIF_XYZF2, ...)"
-                      : "unsupported system value ") +
-            (*B == BuiltInPosition ? "" : Name));
+      error("unsupported system value " + Name);
       continue;
     }
     std::optional<unsigned> Loc = getDecoration(&GV, DecLocation);
@@ -371,8 +395,9 @@ void Adapter::lowerInputsOutputs() {
     } else {
       if (!Full.starts_with_insensitive("GIF_")) {
         error("output " + Full +
-              ": a VU vertex program writes GIF registers "
-              "(GIF_RGBAQ, GIF_ST, GIF_XYZ2, ...)");
+              ": a VU vertex program writes SV_Position (with COLOR0 and "
+              "TEXCOORD0) or GIF registers (GIF_RGBAQ, GIF_ST, GIF_XYZ2, "
+              "...)");
         continue;
       }
       // GIF_<register>, and anything after another underscore to tell two
@@ -401,6 +426,246 @@ void Adapter::lowerInputsOutputs() {
     // is never negative, and converts like a signed one (ITOF0).
     if (AS == SPVInput && !StringRef(Kind).split("_f").first.contains("32"))
       makeSignedConversions(New);
+  }
+}
+
+/// \p V is the same for every vertex: made of uniforms and constants only.
+static bool isUniformValue(Value *V, unsigned Depth = 0) {
+  if (isa<Constant>(V))
+    return true;
+  auto *I = dyn_cast<Instruction>(V);
+  if (!I || Depth > 8)
+    return false;
+  if (auto *LI = dyn_cast<LoadInst>(I)) {
+    auto *GV = dyn_cast<GlobalVariable>(
+        getUnderlyingObject(LI->getPointerOperand()));
+    return LI->isSimple() && GV && GV->getAddressSpace() == VUAS::Uniform &&
+           LI->getPointerOperand()->stripInBoundsConstantOffsets() == GV;
+  }
+  if (!isa<ShuffleVectorInst, ExtractElementInst, InsertElementInst,
+           BinaryOperator, UnaryOperator>(I))
+    return false;
+  return all_of(I->operands(),
+                [&](Value *Op) { return isUniformValue(Op, Depth + 1); });
+}
+
+/// The vector that \p V only takes apart and puts together again, field by
+/// field, as llvm.matrix.multiply's expansion does; otherwise \p V.
+static Value *skipRebuild(Value *V) {
+  auto *VT = dyn_cast<FixedVectorType>(V->getType());
+  if (!VT)
+    return V;
+  Value *Src = nullptr;
+  unsigned N = VT->getNumElements(), Seen = 0;
+  for (Value *I = V; Seen != (1u << N) - 1;) {
+    auto *Ins = dyn_cast<InsertElementInst>(I);
+    auto *Ext = Ins ? dyn_cast<ExtractElementInst>(Ins->getOperand(1)) : nullptr;
+    auto *To = Ins ? dyn_cast<ConstantInt>(Ins->getOperand(2)) : nullptr;
+    auto *From = Ext ? dyn_cast<ConstantInt>(Ext->getIndexOperand()) : nullptr;
+    if (!To || !From || To->getZExtValue() != From->getZExtValue() ||
+        To->getZExtValue() >= N || (Seen & (1u << To->getZExtValue())) ||
+        Ext->getVectorOperandType() != VT ||
+        (Src && Src != Ext->getVectorOperand()))
+      return V;
+    Src = Ext->getVectorOperand();
+    Seen |= 1u << To->getZExtValue();
+    I = Ins->getOperand(0);
+  }
+  return Src;
+}
+
+namespace {
+/// The viewport on a position in clip space, before the division by w:
+/// v -> v * scale + v.wwww * move (scale.w 1, move.w 0). It is linear, so for
+/// a position that is a sum of uniform vectors times scalars, as mul(mvp, v)
+/// makes it, it goes to the uniform vectors: once per draw, not per vertex.
+struct Viewport {
+  IRBuilder<> &B;
+  Value *Scale, *Move;
+
+  Value *direct(Value *V) {
+    Value *W = B.CreateShuffleVector(V, {3, 3, 3, 3});
+    return B.CreateFAdd(B.CreateFMul(V, Scale), B.CreateFMul(W, Move));
+  }
+
+  static bool isLinear(Value *V, bool &AnyVertex, unsigned Depth = 0) {
+    V = skipRebuild(V);
+    if (isUniformValue(V))
+      return true;
+    AnyVertex = true;
+    auto *BO = dyn_cast<BinaryOperator>(V);
+    if (!BO || Depth > 16)
+      return false;
+    Value *L = BO->getOperand(0), *R = BO->getOperand(1);
+    switch (BO->getOpcode()) {
+    case Instruction::FAdd:
+    case Instruction::FSub:
+      return isLinear(L, AnyVertex, Depth + 1) &&
+             isLinear(R, AnyVertex, Depth + 1);
+    case Instruction::FMul:
+      return (isUniformValue(L) && isSplatValue(R)) ||
+             (isUniformValue(R) && isSplatValue(L));
+    default:
+      return false;
+    }
+  }
+
+  Value *linear(Value *V) {
+    V = skipRebuild(V);
+    if (isUniformValue(V))
+      return direct(V);
+    auto *BO = cast<BinaryOperator>(V);
+    Value *L = BO->getOperand(0), *R = BO->getOperand(1);
+    if (BO->getOpcode() != Instruction::FMul)
+      L = linear(L), R = linear(R);
+    else if (isUniformValue(L))
+      L = direct(L);
+    else
+      R = direct(R);
+    Value *New = B.CreateBinOp(BO->getOpcode(), L, R);
+    if (auto *I = dyn_cast<Instruction>(New))
+      I->copyIRFlags(BO);
+    return New;
+  }
+
+  Value *apply(Value *V) {
+    bool AnyVertex = false;
+    return isLinear(V, AnyVertex) && AnyVertex ? linear(V) : direct(V);
+  }
+};
+} // namespace
+
+/// The outputs of a program with SV_Position as GIF registers, with what a
+/// GPU does between a vertex shader and the rasterizer, but clipping: the
+/// triangles must lie inside the guard band and in front of the eye.
+void Adapter::lowerStandardOutputs() {
+  if (!Position)
+    return;
+  static constexpr const char *Outputs =
+      "a program with SV_Position writes COLOR0 and TEXCOORD0 beside it";
+  GlobalVariable *Color = nullptr, *Tex = nullptr;
+  for (GlobalVariable *GV : StandardOutputs) {
+    StringRef Name = GV->getName().split('.').first;
+    GlobalVariable **Slot = Name.equals_insensitive("COLOR0")      ? &Color
+                            : Name.equals_insensitive("TEXCOORD0") ? &Tex
+                                                                   : nullptr;
+    if (!Slot || *Slot || !GV->getValueType()->getScalarType()->isFloatTy()) {
+      error("output " + Name + ": " + Outputs + ", floats");
+      return;
+    }
+    *Slot = GV;
+  }
+
+  // Each output is stored once, all in one block (clang stores the struct
+  // that the shader returns).
+  StoreInst *Last = nullptr;
+  auto Take = [&](GlobalVariable *GV) -> Value * {
+    GV->removeDeadConstantUsers();
+    auto *SI = GV->hasOneUse() ? dyn_cast<StoreInst>(GV->user_back()) : nullptr;
+    if (!SI || SI->getPointerOperand() != GV ||
+        SI->getValueOperand()->getType() != GV->getValueType() ||
+        SI->getFunction() != Entry ||
+        (Last && Last->getParent() != SI->getParent())) {
+      error("output " + GV->getName().split('.').first +
+            ": not written once, at the end of the program");
+      return nullptr;
+    }
+    if (!Last || Last->comesBefore(SI))
+      Last = SI;
+    return SI->getValueOperand();
+  };
+  Value *P = Take(Position);
+  Value *C = Color ? Take(Color) : nullptr;
+  Value *T = Tex ? Take(Tex) : nullptr;
+  if (Failed)
+    return;
+
+  auto *F4 = FixedVectorType::get(Type::getFloatTy(Ctx), 4);
+  auto *I4 = FixedVectorType::get(Type::getInt32Ty(Ctx), 4);
+  GlobalVariable *Scale = addUniform("viewport_scale", F4, UniformEnd);
+  GlobalVariable *Move = addUniform("viewport_move", F4, UniformEnd + 16);
+
+  IRBuilder<> B(Last);
+  FastMathFlags FMF;
+  FMF.setAllowReassoc();
+  FMF.setNoNaNs();
+  FMF.setNoInfs();
+  FMF.setNoSignedZeros();
+  FMF.setAllowReciprocal();
+  FMF.setApproxFunc();
+  B.setFastMathFlags(FMF);
+
+  unsigned Order = 0;
+  auto Output = [&](Value *V, StringRef Reg) {
+    auto *New = new GlobalVariable(M, V->getType(), /*isConstant=*/false,
+                                   GlobalValue::ExternalLinkage, nullptr,
+                                   "gif_" + Reg, nullptr,
+                                   GlobalValue::NotThreadLocal, VUAS::Output);
+    New->setMetadata("vu.output",
+                     MDNode::get(Ctx, {ConstantAsMetadata::get(ConstantInt::get(
+                                           Type::getInt32Ty(Ctx), Order++)),
+                                       MDString::get(Ctx, Reg)}));
+    B.CreateStore(V, New);
+  };
+
+  P = Viewport{B, B.CreateLoad(F4, Scale), B.CreateLoad(F4, Move)}.apply(P);
+  Value *Q = B.CreateFDiv(ConstantFP::get(B.getFloatTy(), 1.0),
+                          B.CreateExtractElement(P, 3));
+  if (T) {
+    // s * q, t * q, q: the GS divides by q again for every pixel.
+    auto *VT = dyn_cast<FixedVectorType>(T->getType());
+    if (!VT)
+      T = B.CreateInsertElement(PoisonValue::get(F4), T, uint64_t(0));
+    else if (VT->getNumElements() == 1)
+      T = B.CreateShuffleVector(T, {0, -1, -1, -1});
+    else
+      T = B.CreateShuffleVector(T, {0, 1, -1, -1});
+    if (!VT || VT->getNumElements() == 1)
+      T = B.CreateInsertElement(T, ConstantFP::get(B.getFloatTy(), 0.0), 1);
+    T = B.CreateFMul(T, B.CreateVectorSplat(4, Q));
+    Output(B.CreateInsertElement(T, Q, 2), "st");
+  }
+  if (C || T) {
+    // 1.0 is 128 in the GS where a texture is multiplied by the colour, and
+    // for alpha; without a texture the colour goes to the frame buffer, 255.
+    // The GS takes Q for the texture at RGBAQ, so a texture needs one. The VU
+    // rounds towards 0: the factors are a little larger, so that n / 255
+    // times 255 is n, not n - 1.
+    constexpr double Up = 1.0 + 1.0 / (1 << 19);
+    Constant *One = ConstantFP::get(B.getFloatTy(), 1.0);
+    Constant *RGB = ConstantFP::get(B.getFloatTy(), (T ? 128.0 : 255.0) * Up);
+    Constant *Alpha = ConstantFP::get(B.getFloatTy(), 128.0 * Up);
+    unsigned N = 0;
+    if (C)
+      if (auto *VT = dyn_cast<FixedVectorType>(C->getType()))
+        N = VT->getNumElements();
+    if (C && N < 3) {
+      error("output COLOR0: a float3 or a float4");
+      return;
+    }
+    if (!C)
+      C = ConstantVector::getSplat(ElementCount::getFixed(4), One);
+    else if (N == 3)
+      C = B.CreateInsertElement(B.CreateShuffleVector(C, {0, 1, 2, -1}), One,
+                                3);
+    C = B.CreateFMul(C, ConstantVector::get({RGB, RGB, RGB, Alpha}));
+    C = B.CreateMaxNum(C, ConstantFP::get(F4, 0.0));
+    C = B.CreateMinNum(C, ConstantFP::get(F4, 255.0));
+    // vu.hlsli's rgba8: the integer in the low bits of the mantissa.
+    C = B.CreateFAdd(C, ConstantFP::get(F4, 12582912.0));
+    Output(B.CreateBitCast(C, I4), "rgbaq");
+  }
+  P = B.CreateFMul(P, B.CreateVectorSplat(4, Q));
+  P = B.CreateFMul(P, ConstantFP::get(F4, 16.0));
+  Output(B.CreateFPToSI(P, I4), "xyz2");
+
+  StandardOutputs.push_back(Position);
+  for (GlobalVariable *GV : StandardOutputs) {
+    auto *SI = cast<StoreInst>(GV->user_back());
+    Value *V = SI->getValueOperand();
+    SI->eraseFromParent();
+    RecursivelyDeleteTriviallyDeadInstructions(V);
+    GV->eraseFromParent();
   }
 }
 
@@ -1079,6 +1344,7 @@ bool Adapter::run() {
   lowerResources();
   lowerIntrinsics();
   lowerVUFunctions();
+  lowerStandardOutputs();
 
   Entry->removeFnAttr("hlsl.shader");
   Entry->removeFnAttr("hlsl.numthreads");

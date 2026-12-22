@@ -458,8 +458,96 @@ bool VULowerMemory::lowerStore(StoreInst &SI) {
   return true;
 }
 
+/// \p SI as a store of field \p Field of the vector \p Vec.
+static bool isFieldStore(StoreInst &SI, Value *&Vec, unsigned &Field) {
+  auto *X = dyn_cast<ExtractElementInst>(SI.getValueOperand());
+  auto *K = X ? dyn_cast<ConstantInt>(X->getIndexOperand()) : nullptr;
+  auto *VT = X ? dyn_cast<FixedVectorType>(X->getVectorOperandType()) : nullptr;
+  if (!SI.isSimple() || !K || !VT || VT->getNumElements() > 4 ||
+      VT->getElementType()->getPrimitiveSizeInBits() != 32 ||
+      K->getValue().uge(VT->getNumElements()))
+    return false;
+  Vec = X->getVectorOperand();
+  Field = K->getZExtValue();
+  return true;
+}
+
+/// Stores of fields of one vector next to each other in memory, as clang
+/// makes of an assignment to a swizzle (mem[a].xyz = v), are one store: one
+/// masked SQ instead of one per field. Nothing between them may access memory.
+static bool mergeFieldStores(BasicBlock &BB, const DataLayout &DL) {
+  struct Part {
+    StoreInst *SI;
+    unsigned Field;
+    int64_t Offset;
+  };
+  SmallVector<Part, 4> Run;
+  Value *RunVec = nullptr, *RunBase = nullptr;
+  bool Changed = false;
+
+  auto Flush = [&] {
+    SmallVector<Part, 4> Parts;
+    std::swap(Parts, Run);
+    if (Parts.size() < 2)
+      return;
+    StoreInst *Last = Parts.back().SI;
+    AAMDNodes AA = Last->getAAMetadata();
+    bool SameAA = all_of(
+        Parts, [&](const Part &P) { return P.SI->getAAMetadata() == AA; });
+    llvm::sort(Parts, [](const Part &A, const Part &B) {
+      return A.Offset < B.Offset;
+    });
+    SmallVector<int, 4> Mask;
+    for (const Part &P : Parts) {
+      if (P.Offset != Parts[0].Offset + 4 * int64_t(Mask.size()))
+        return;
+      Mask.push_back(P.Field);
+    }
+    IRBuilder<> B(Last);
+    Value *Ptr = Parts[0].SI->getPointerOperand();
+    StoreInst *New = B.CreateAlignedStore(B.CreateShuffleVector(RunVec, Mask),
+                                          Ptr, Parts[0].SI->getAlign());
+    if (SameAA)
+      New->setAAMetadata(AA);
+    for (const Part &P : Parts) {
+      Value *V = P.SI->getValueOperand(), *A = P.SI->getPointerOperand();
+      P.SI->eraseFromParent();
+      RecursivelyDeleteTriviallyDeadInstructions(V);
+      RecursivelyDeleteTriviallyDeadInstructions(A);
+    }
+    Changed = true;
+  };
+
+  SmallVector<Instruction *, 32> Memory;
+  for (Instruction &I : BB)
+    if (I.mayReadOrWriteMemory())
+      Memory.push_back(&I);
+  for (Instruction *I : Memory) {
+    auto *SI = dyn_cast<StoreInst>(I);
+    Value *Vec;
+    unsigned Field;
+    if (!SI || !isFieldStore(*SI, Vec, Field)) {
+      Flush();
+      continue;
+    }
+    APInt Off(DL.getIndexTypeSizeInBits(SI->getPointerOperandType()), 0);
+    Value *Base = SI->getPointerOperand()->stripAndAccumulateConstantOffsets(
+        DL, Off, /*AllowNonInbounds=*/true);
+    if (!Run.empty() && (Vec != RunVec || Base != RunBase || Run.size() == 4))
+      Flush();
+    RunVec = Vec;
+    RunBase = Base;
+    Run.push_back({SI, Field, Off.getSExtValue()});
+  }
+  Flush();
+  return Changed;
+}
+
 bool VULowerMemory::runOnFunction(Function &F) {
   DL = &F.getDataLayout();
+  bool Merged = false;
+  for (BasicBlock &BB : F)
+    Merged |= mergeFieldStores(BB, *DL);
   SmallVector<Instruction *, 32> Accesses;
   for (Instruction &I : instructions(F))
     if (isa<LoadInst, StoreInst>(I))
@@ -479,5 +567,5 @@ bool VULowerMemory::runOnFunction(Function &F) {
     I->eraseFromParent();
     RecursivelyDeleteTriviallyDeadInstructions(Ptr);
   }
-  return !Accesses.empty();
+  return Merged || !Accesses.empty();
 }

@@ -46,6 +46,46 @@ body: |
     PROGRAM_END
 ...
 
+# The store reads the old vf2 in the word that writes it: it stays there.
+---
+name: keep_lower_antidep
+body: |
+  ; CHECK-LABEL: name: keep_lower_antidep
+  ; CHECK: bb.0:
+  ; CHECK-NEXT:   successors: %bb.1(0x40000000), %bb.2(0x40000000)
+  ; CHECK-NEXT: {{  $}}
+  ; CHECK-NEXT:   $vi3 = IADDI $vi3, 1
+  ; CHECK-NEXT:   $vi4 = IADDI $vi4, 1
+  ; CHECK-NEXT:   BUNDLE {
+  ; CHECK-NEXT:     $vf2 = MUL 15, $vf1, $vf1
+  ; CHECK-NEXT:     SQ 15, $vf2, 0, $vi5
+  ; CHECK-NEXT:   }
+  ; CHECK-NEXT:   IBNE $vi3, $vi6, %bb.2
+  ; CHECK-NEXT:   DSNOP
+  ; CHECK-NEXT: {{  $}}
+  ; CHECK-NEXT: bb.1:
+  ; CHECK-NEXT:   PROGRAM_END
+  ; CHECK-NEXT: {{  $}}
+  ; CHECK-NEXT: bb.2:
+  ; CHECK-NEXT:   PROGRAM_END
+  bb.0:
+    successors: %bb.1, %bb.2
+
+    $vi3 = IADDI $vi3, 1
+    $vi4 = IADDI $vi4, 1
+    BUNDLE {
+      $vf2 = MUL 15, $vf1, $vf1
+      SQ 15, $vf2, 0, $vi5
+    }
+    IBNE $vi3, $vi6, %bb.2
+
+  bb.1:
+    PROGRAM_END
+
+  bb.2:
+    PROGRAM_END
+...
+
 # The word before the branch has no lower instruction.
 ---
 name: free_lower

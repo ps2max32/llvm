@@ -182,6 +182,14 @@ static MachineInstr *fillDelaySlot(MachineInstr &BranchWord,
                       MBB.getParent()->getSubtarget().getInstrItineraryData()) >
             1)
       return nullptr;
+    // The upper instruction of its word may write what Lower reads: in one
+    // word Lower reads the old value, one word later the new one.
+    for (MachineInstr *MI : VU::getWordInstrs(*PrevWord))
+      if (MI != Lower)
+        for (const MachineOperand &MO : Lower->operands())
+          if (MO.isReg() && MO.getReg() &&
+              MI->modifiesRegister(MO.getReg(), &TRI))
+            return nullptr;
     // Lower moves into the word of Upper, which no longer sees its results.
     if (Upper)
       for (const MachineOperand &MO : Lower->all_defs())

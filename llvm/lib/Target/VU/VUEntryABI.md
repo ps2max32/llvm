@@ -219,13 +219,24 @@ llc -mtriple=vu -mcpu=vu0|vu1 -O3 -filetype=obj
 | inputs (7), `Location` | inputs; the format from a semantic suffix (`COLOR_V4_8U`) or the type |
 | `SV_VertexID` (built-in 42) | `llvm.vu.item.index` |
 | outputs (8) `GIF_<register>[_<suffix>]` | outputs |
-| `SV_Position` | an error: a vertex program writes GIF registers |
+| outputs (8) `SV_Position` (built-in 0), `COLOR0`, `TEXCOORD0` | standard outputs (below) |
 | the structured buffer (`resource.getpointer`, `getdimensions.x`) | the items; `llvm.vu.item.count`; in register space 1 (vu.hlsli: `VU_MEMORY`) the items with `!vu.memory` |
 | `SV_DispatchThreadID` (`spv.thread.id` 0) | `llvm.vu.item.index` |
 | a static (10) that is written | a private global with `!vu.carry` |
 | calls to a declared `vu::__<name>` (vu.hlsli: `__clip`, `__fcand`, `__fcor`, `__fcget`; in a compute program `__xtop`, `__xitop`, `__xgkick`, `__yield`), after inlining into the entry | `llvm.vu.<name>` |
 | `llvm.spv.*` math, `llvm.matrix.multiply` | generic IR |
 | convergence tokens | removed |
+
+**Standard outputs.** A vertex shader with `SV_Position` (a position in clip
+space) gets what a GPU does after it, and its outputs become `st` (with
+`TEXCOORD0`), `rgbaq` (with `COLOR0` or `TEXCOORD0`) and `xyz2`, in this order:
+the division by w; the viewport, `p * viewport_scale + p.wwww * viewport_move`
+before the division, two uniforms (4 floats each) after those of the cbuffers,
+in GS pixels and 1/16 of a Z value, with w 1 and 0; the colour times 128
+(a texture is multiplied by it) or 255 (no texture), alpha times 128, clamped to
+0..255 and truncated; and the GIF's formats. For a position that is a sum of
+uniform vectors times scalars, as `mul(m, v)` is, the viewport goes to the
+uniform vectors, once per draw. Nothing is clipped. Any other output is an error.
 
 After the entry lowering, `VUNarrowInt` does scalar integer operations wider
 than 16 bits in 16 bits (the VI registers), and `VULowerMemory` makes the
