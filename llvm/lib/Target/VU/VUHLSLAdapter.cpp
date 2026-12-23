@@ -67,6 +67,7 @@
 #include "llvm/TargetParser/Triple.h"
 #include "llvm/Transforms/Utils/Cloning.h"
 #include "llvm/Transforms/Utils/Local.h"
+#include <map>
 
 using namespace llvm;
 
@@ -116,7 +117,10 @@ enum : unsigned {
 class Adapter {
   Module &M;
   LLVMContext &Ctx;
-  Function *Entry = nullptr;
+  Function *Entry = nullptr; // the first of Entries
+  /// The programs of the module: one, or several compute programs over VU
+  /// data memory (VU_MEMORY).
+  SmallVector<Function *, 2> Entries;
   bool Vertex = false;
   bool Failed = false;
   /// Bytes of the cbuffers' uniforms.
@@ -151,6 +155,7 @@ class Adapter {
   void lowerResources();
   void lowerIntrinsics();
   void lowerVUFunctions();
+  void collectEntries();
 
 public:
   Adapter(Module &M) : M(M), Ctx(M.getContext()) {}
@@ -309,10 +314,10 @@ static std::string getFormat(StringRef Semantic, Type *T) {
   return N == 1 ? "s32" : "v" + utostr(N) + "_32";
 }
 
-/// uitofp of values loaded from \p GV, also of their fields, is sitofp.
-static void makeSignedConversions(GlobalVariable *GV) {
+/// uitofp of \p Src or values loaded from it, also of their fields, is sitofp.
+static void makeSignedConversions(Value *Src) {
   SmallVector<Value *, 8> Work;
-  for (User *U : GV->users())
+  for (User *U : Src->users())
     Work.push_back(U);
   while (!Work.empty()) {
     Value *V = Work.pop_back_val();
@@ -928,70 +933,107 @@ void Adapter::lowerStatics(const DataLayout &SrcDL) {
   }
 }
 
+/// The spv.resource.handlefrombinding (or -implicitbinding) call that makes
+/// the resource handle \p V: itself, or what is stored in the global that a
+/// function reads it from, also through the PHIs of a loop.
+static IntrinsicInst *getHandle(Value *V) {
+  SmallVector<Value *, 4> Work{V};
+  SmallPtrSet<Value *, 8> Seen;
+  IntrinsicInst *Handle = nullptr;
+  GlobalVariable *From = nullptr;
+  while (!Work.empty()) {
+    V = Work.pop_back_val();
+    if (!Seen.insert(V).second)
+      continue;
+    if (auto *PN = dyn_cast<PHINode>(V)) {
+      append_range(Work, PN->incoming_values());
+      continue;
+    }
+    if (auto *II = dyn_cast<IntrinsicInst>(V)) {
+      if (Handle && Handle != II)
+        return nullptr;
+      Handle = II;
+      continue;
+    }
+    auto *LI = dyn_cast<LoadInst>(V);
+    auto *GV = LI ? dyn_cast<GlobalVariable>(LI->getPointerOperand()) : nullptr;
+    if (!GV || (From && From != GV))
+      return nullptr;
+    From = GV;
+  }
+  if (From && !Handle)
+    for (User *U : From->users())
+      if (auto *SI = dyn_cast<StoreInst>(U);
+          SI && SI->getPointerOperand() == From)
+        if (auto *II = dyn_cast<IntrinsicInst>(SI->getValueOperand()))
+          return II;
+  return From ? nullptr : Handle;
+}
+
 void Adapter::lowerResources() {
-  GlobalVariable *Items = nullptr;
-  Type *ItemsTy = nullptr;
+  // The items; or VU data memory itself (vu.hlsli's VU_MEMORY, register space
+  // 1), by its register: 0, and the views of it.
+  std::map<unsigned, GlobalVariable *> Buffers;
   bool Memory = false;
+  DenseMap<IntrinsicInst *, GlobalVariable *> Handles;
+  SmallVector<IntrinsicInst *, 8> Dead;
   for (Function &F : M)
-    for (Instruction &I : make_early_inc_range(instructions(F))) {
+    for (Instruction &I : instructions(F)) {
       auto *II = dyn_cast<IntrinsicInst>(&I);
-      if (!II)
+      if (!II ||
+          (II->getIntrinsicID() != Intrinsic::spv_resource_handlefrombinding &&
+           II->getIntrinsicID() !=
+               Intrinsic::spv_resource_handlefromimplicitbinding))
         continue;
-      IRBuilder<> B(II);
-      switch (II->getIntrinsicID()) {
-      case Intrinsic::spv_resource_handlefrombinding:
-      case Intrinsic::spv_resource_handlefromimplicitbinding: {
-        auto *TT = dyn_cast<TargetExtType>(II->getType());
-        if (!TT || TT->getNumTypeParameters() < 1) {
-          error("unsupported resource");
-          break;
-        }
-        Type *T = TT->getTypeParameter(0);
-        // A cbuffer's handle (see lowerCBuffers).
-        auto *ST = dyn_cast<StructType>(T);
-        if (II->use_empty() ||
-            (ST && ST->hasName() && ST->getName().starts_with("__cblayout"))) {
-          II->replaceAllUsesWith(PoisonValue::get(II->getType()));
-          II->eraseFromParent();
-          break;
-        }
-        if (Items && T != ItemsTy) {
-          error("a compute program has one structured buffer");
-          break;
-        }
-        // VU data memory itself (vu.hlsli's VU_MEMORY): register space 1.
-        bool IsMemory =
-            II->getIntrinsicID() == Intrinsic::spv_resource_handlefrombinding &&
-            isa<ConstantInt>(II->getArgOperand(0)) &&
-            cast<ConstantInt>(II->getArgOperand(0))->isOne();
-        if (Items && IsMemory != Memory) {
-          error("a compute program has items or VU_MEMORY, not both");
-          break;
-        }
-        if (!Items) {
-          ItemsTy = T;
-          Memory = IsMemory;
-          std::string Name = "items";
-          if (auto *Str = dyn_cast<GlobalVariable>(
-                  II->getArgOperand(II->arg_size() - 1)->stripPointerCasts()))
-            if (auto *CDA =
-                    dyn_cast_or_null<ConstantDataArray>(Str->getInitializer()))
-              if (CDA->isCString())
-                Name = CDA->getAsCString().str();
-          Items = new GlobalVariable(M, T, false, GlobalValue::ExternalLinkage,
-                                     nullptr, Name, nullptr,
-                                     GlobalValue::NotThreadLocal, VUAS::Items);
-          if (Memory)
-            Items->setMetadata("vu.memory", MDNode::get(Ctx, {}));
-        }
-        // Users of the handle refer to the items.
-        II->replaceAllUsesWith(PoisonValue::get(II->getType()));
-        II->eraseFromParent();
-        break;
+      Dead.push_back(II);
+      auto *TT = dyn_cast<TargetExtType>(II->getType());
+      if (!TT || TT->getNumTypeParameters() < 1) {
+        error("unsupported resource");
+        continue;
       }
-      default:
-        break;
+      Type *T = TT->getTypeParameter(0);
+      // A cbuffer's handle (see lowerCBuffers).
+      auto *ST = dyn_cast<StructType>(T);
+      if (II->use_empty() ||
+          (ST && ST->hasName() && ST->getName().starts_with("__cblayout")))
+        continue;
+      auto Arg = [&](unsigned N) -> uint64_t {
+        auto *CI = dyn_cast<ConstantInt>(II->getArgOperand(N));
+        return CI ? CI->getZExtValue() : 0;
+      };
+      bool IsMemory =
+          II->getIntrinsicID() == Intrinsic::spv_resource_handlefrombinding &&
+          Arg(0) == 1;
+      if (!Buffers.empty() && IsMemory != Memory) {
+        error("a compute program has items or VU_MEMORY, not both");
+        continue;
       }
+      Memory = IsMemory;
+      GlobalVariable *&Buf = Buffers[Memory ? Arg(1) : 0];
+      if (Buf && Buf->getValueType() != T) {
+        error("a compute program has one structured buffer");
+        continue;
+      }
+      if (!Buf) {
+        std::string Name = "items";
+        if (auto *Str = dyn_cast<GlobalVariable>(
+                II->getArgOperand(II->arg_size() - 1)->stripPointerCasts()))
+          if (auto *CDA =
+                  dyn_cast_or_null<ConstantDataArray>(Str->getInitializer()))
+            if (CDA->isCString())
+              Name = CDA->getAsCString().str();
+        Buf = new GlobalVariable(M, T, false, GlobalValue::ExternalLinkage,
+                                 nullptr, Name, nullptr,
+                                 GlobalValue::NotThreadLocal, VUAS::Items);
+        if (Memory)
+          Buf->setMetadata(
+              "vu.memory",
+              Arg(1) ? MDNode::get(Ctx, ConstantAsMetadata::get(
+                                            ConstantInt::get(
+                                                Type::getInt32Ty(Ctx), Arg(1))))
+                     : MDNode::get(Ctx, {}));
+      }
+      Handles[II] = Buf;
     }
   for (Function &F : M)
     for (Instruction &I : make_early_inc_range(instructions(F))) {
@@ -1001,15 +1043,19 @@ void Adapter::lowerResources() {
       IRBuilder<> B(II);
       Value *R = nullptr;
       switch (II->getIntrinsicID()) {
-      case Intrinsic::spv_resource_getpointer:
-        if (!Items) {
+      case Intrinsic::spv_resource_getpointer: {
+        IntrinsicInst *H = getHandle(II->getArgOperand(0));
+        GlobalVariable *Buf = H ? Handles.lookup(H) : nullptr;
+        if (!Buf) {
           error("a resource that is not the items");
           continue;
         }
         R = B.CreateAddrSpaceCast(
-            B.CreateGEP(ItemsTy, Items, {B.getInt16(0), II->getArgOperand(1)}),
+            B.CreateGEP(Buf->getValueType(), Buf,
+                        {B.getInt16(0), II->getArgOperand(1)}),
             II->getType());
         break;
+      }
       case Intrinsic::spv_resource_getdimensions_x:
         R = B.CreateZExtOrTrunc(
             B.CreateIntrinsic(B.getInt16Ty(), Intrinsic::vu_item_count, {}),
@@ -1032,6 +1078,10 @@ void Adapter::lowerResources() {
       II->replaceAllUsesWith(R);
       II->eraseFromParent();
     }
+  for (IntrinsicInst *II : Dead) {
+    II->replaceAllUsesWith(PoisonValue::get(II->getType()));
+    II->eraseFromParent();
+  }
 }
 
 static Value *getDot(IRBuilder<> &B, Value *X, Value *Y) {
@@ -1223,6 +1273,17 @@ void Adapter::lowerIntrinsics() {
       case Intrinsic::matrix_multiply:
         R = getMatrixMultiply(B, II);
         break;
+      case Intrinsic::matrix_transpose: {
+        // Both in columns: field I of column J is field J of column I.
+        unsigned Rows = cast<ConstantInt>(Arg(1))->getZExtValue();
+        unsigned Cols = cast<ConstantInt>(Arg(2))->getZExtValue();
+        SmallVector<int, 16> Mask;
+        for (unsigned J = 0; J != Rows; ++J)
+          for (unsigned I = 0; I != Cols; ++I)
+            Mask.push_back(I * Rows + J);
+        R = B.CreateShuffleVector(Arg(0), Mask);
+        break;
+      }
       default:
         if (II->getIntrinsicID() != Intrinsic::not_intrinsic &&
             II->getCalledFunction()->getName().starts_with("llvm.spv.")) {
@@ -1271,16 +1332,18 @@ void Adapter::lowerVUFunctions() {
   // vu.hlsli's functions around them are inlined into the entry first, where
   // their operands are known (a constant mask). The copies in vu.hlsli's own
   // functions are left; those are not used, and go away.
+  SmallVector<Function *, 2> Callers(Entries);
+  if (Clipper)
+    Callers.push_back(Clipper);
   for (bool Changed = true; Changed;) {
     Changed = false;
     SmallVector<CallBase *, 8> Calls;
-    for (Function *F : {Entry, Clipper})
-      if (F)
-        for (Instruction &I : instructions(F))
-          if (auto *CB = dyn_cast<CallBase>(&I))
-            if (Function *Callee = CB->getCalledFunction();
-                Callee && !Callee->isDeclaration())
-              Calls.push_back(CB);
+    for (Function *F : Callers)
+      for (Instruction &I : instructions(F))
+        if (auto *CB = dyn_cast<CallBase>(&I))
+          if (Function *Callee = CB->getCalledFunction();
+              Callee && !Callee->isDeclaration())
+            Calls.push_back(CB);
     for (CallBase *CB : Calls) {
       InlineFunctionInfo IFI;
       Changed |= InlineFunction(*CB, IFI).isSuccess();
@@ -1293,7 +1356,7 @@ void Adapter::lowerVUFunctions() {
     for (User *U : make_early_inc_range(F.users())) {
       auto *CI = dyn_cast<CallInst>(U);
       if (!CI || CI->getCalledFunction() != &F ||
-          (CI->getFunction() != Entry && CI->getFunction() != Clipper))
+          !is_contained(Callers, CI->getFunction()))
         continue;
       bool InClipper = CI->getFunction() == Clipper;
       IRBuilder<> B(CI);
@@ -1368,6 +1431,25 @@ void Adapter::lowerVUFunctions() {
         R = B.CreateZExt(
             B.CreateIntrinsic(B.getInt16Ty(), Intrinsic::vu_fcget, {}),
             CI->getType());
+      } else if (Name == "viewport" && CI->arg_size() == 3) {
+        // vu::viewport(p, scale, move): see Viewport.
+        FastMathFlags FMF;
+        FMF.setFast();
+        B.setFastMathFlags(FMF);
+        R = Viewport{B, CI->getArgOperand(1), CI->getArgOperand(2)}.apply(
+            CI->getArgOperand(0));
+      } else if (Name == "small" && CI->arg_size() == 1) {
+        // vu::small(v): 8- or 16-bit fields that UNPACK made 32 bits of.
+        makeSignedConversions(CI);
+        R = CI->getArgOperand(0);
+      } else if (Name == "any_w" && CI->arg_size() == 1) {
+        // vu::any_w(v): nothing reads w, so nothing computes it.
+        R = B.CreateShuffleVector(CI->getArgOperand(0),
+                                  {0, 1, 2, PoisonMaskElem});
+      } else if (Name == "uniforms_at" && CI->arg_size() == 1 && !Vertex) {
+        B.CreateIntrinsic(
+            Intrinsic::vu_uniforms_at, {},
+            {B.CreateZExtOrTrunc(CI->getArgOperand(0), B.getInt16Ty())});
       } else if (Intrinsic::ID ID = getControlIntrinsic(Name, CI->arg_size())) {
         if (Vertex && !InClipper) {
           error("vu::" + Name +
@@ -1403,23 +1485,51 @@ void Adapter::lowerVUFunctions() {
   }
 }
 
-bool Adapter::run() {
+void Adapter::collectEntries() {
+  SmallVector<Function *, 2> VertexEntries;
   for (Function &F : M) {
     Attribute S = F.getFnAttribute("hlsl.shader");
     if (!S.isValid() || F.isDeclaration())
       continue;
-    if (Entry) {
-      error("one entry point per module");
-      return true;
-    }
-    Entry = &F;
     StringRef Stage = S.getValueAsString();
-    if (Stage != "vertex" && Stage != "compute") {
+    if (Stage == "vertex") {
+      VertexEntries.push_back(&F);
+    } else if (Stage == "compute") {
+      Entries.push_back(&F);
+    } else {
+      Entry = &F;
       error("a VU program is a vertex or compute shader, not " + Stage);
-      return true;
+      return;
     }
-    Vertex = Stage == "vertex";
   }
+  Vertex = Entries.empty();
+  if (Vertex) {
+    Entries = VertexEntries;
+  } else {
+    // A vertex shader beside a compute program is a function that the program
+    // calls: clang's entry for it, which reads its inputs and writes its
+    // outputs, goes away.
+    for (Function *F : VertexEntries)
+      F->eraseFromParent();
+    for (GlobalVariable &GV : make_early_inc_range(M.globals()))
+      if (GV.getAddressSpace() == SPVInput ||
+          GV.getAddressSpace() == SPVOutput) {
+        GV.removeDeadConstantUsers();
+        if (GV.use_empty())
+          GV.eraseFromParent();
+      }
+  }
+  if (Entries.empty())
+    return;
+  Entry = Entries[0];
+  if (Vertex && Entries.size() > 1)
+    error("one vertex shader per module");
+}
+
+bool Adapter::run() {
+  collectEntries();
+  if (Failed)
+    return true;
   if (!Entry)
     return false;
 
@@ -1443,10 +1553,12 @@ bool Adapter::run() {
   lowerVUFunctions();
   lowerStandardOutputs();
 
-  Entry->removeFnAttr("hlsl.shader");
-  Entry->removeFnAttr("hlsl.numthreads");
-  Entry->addFnAttr("vu-entry", Vertex ? "vertex" : "compute");
-  Entry->addFnAttr("vu-header-prefix", HeaderPrefix);
+  for (Function *F : Entries) {
+    F->removeFnAttr("hlsl.shader");
+    F->removeFnAttr("hlsl.numthreads");
+    F->addFnAttr("vu-entry", Vertex ? "vertex" : "compute");
+    F->addFnAttr("vu-header-prefix", HeaderPrefix);
+  }
   if (BufferQW)
     Entry->addFnAttr("vu-buffer-qw", utostr(BufferQW));
   if (Indexed && Vertex)
@@ -1461,7 +1573,7 @@ bool Adapter::run() {
     if (F.isDeclaration())
       continue;
     // The other functions are inlined into the entry (VUEntryLowering).
-    if (&F != Entry)
+    if (!is_contained(Entries, &F))
       F.setLinkage(GlobalValue::InternalLinkage);
     F.removeFnAttr("target-cpu");
     F.removeFnAttr("target-features");

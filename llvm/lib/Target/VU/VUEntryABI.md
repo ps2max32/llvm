@@ -81,6 +81,7 @@ w of `st`, z and w of `uv`, x, y and z of `fog`.
 | `i16 @llvm.vu.fcget()` | FCGET: the last two judgements, 12 bits |
 | `i16 @llvm.vu.xtop()`, `@llvm.vu.xitop()` | the quadword address of the buffer that the VIF filled (TOP, VU1), and ITOP |
 | `void @llvm.vu.xgkick(i16 at)` | starts the GIF packet at quadword `at` (VU1) |
+| `void @llvm.vu.uniforms.at(i16 at)` | in a compute program over VU memory, once, at its start: the uniforms are from quadword `at` (made of ITOP and constants), not from 0 |
 
 The clipping flags are inaccessible memory to the IR: the calls keep their
 order. A test sees a CLIP 4 cycles after it (no interlock; the compiler keeps
@@ -173,10 +174,15 @@ SIZE ...   the items, ITEM_QW quadwords each (sent and read back in place)
 ```
 
 **Compute program over VU memory** (items with `!vu.memory`): the uniforms are
-from quadword 0, and the rest is the program's, which does its own buffers
+from quadword 0, or from `llvm.vu.uniforms.at`, and the rest is the program's, which does its own buffers
 (XTOP), packets (XGKICK) and batches. There is no item count: the item
-intrinsics are an error. The uniforms are read at the start of the program, not
-after a yield, and the program does not write them through the memory.
+intrinsics are an error. The uniforms are read at the start of the program, not after a yield, and the program does not write them through the memory. A
+module may have several of these programs. They have one layout of uniforms and
+constant tables; the code starts with a jump to each, and `VU_<NAME>_ENTRY` of
+program k is 2 k. The memory may have views, globals with `!vu.memory !{i32 k}`,
+k > 0, at the same addresses: the program promises that two views have no
+quadword in common, so their loads and stores get alias scopes. A global without
+a k may alias all.
 
 ## The header
 
@@ -220,11 +226,14 @@ llc -mtriple=vu -mcpu=vu0|vu1 -O3 -filetype=obj
 | `SV_VertexID` (built-in 42) | `llvm.vu.item.index` |
 | outputs (8) `GIF_<register>[_<suffix>]` | outputs |
 | outputs (8) `SV_Position` (built-in 0), `COLOR0`, `TEXCOORD0` | standard outputs (below) |
-| the structured buffer (`resource.getpointer`, `getdimensions.x`) | the items; `llvm.vu.item.count`; in register space 1 (vu.hlsli: `VU_MEMORY`) the items with `!vu.memory` |
+| the structured buffer (`resource.getpointer`, `getdimensions.x`) | the items; `llvm.vu.item.count`; in register space 1 (vu.hlsli: `VU_MEMORY`, `VU_MEMORY_VIEW`) the items with `!vu.memory`, register k the view k |
 | `SV_DispatchThreadID` (`spv.thread.id` 0) | `llvm.vu.item.index` |
 | a static (10) that is written | a private global with `!vu.carry` |
-| calls to a declared `vu::__<name>` (vu.hlsli: `__clip`, `__fcand`, `__fcor`, `__fcget`; in a compute program `__xtop`, `__xitop`, `__xgkick`, `__yield`), after inlining into the entry | `llvm.vu.<name>` |
-| `llvm.spv.*` math, `llvm.matrix.multiply` | generic IR |
+| calls to a declared `vu::__<name>` (vu.hlsli: `__clip`, `__fcand`, `__fcor`, `__fcget`; in a compute program `__xtop`, `__xitop`, `__xgkick`, `__yield`, `__uniforms_at`), after inlining into the entry | `llvm.vu.<name>` |
+| `vu::__viewport(p, scale, move)` | `p * scale + p.wwww * move`, applied to the uniform vectors as for the standard outputs |
+| `vu::__any_w(v)`, `vu::__small(v)` | `v` with a poison w; `v`, with its conversions to float signed |
+| a vertex shader beside a compute program | a function that the program calls; its own entry, inputs and outputs go away |
+| `llvm.spv.*` math, `llvm.matrix.multiply`, `llvm.matrix.transpose` | generic IR |
 | convergence tokens | removed |
 
 **Standard outputs.** A vertex shader with `SV_Position` (a position in clip

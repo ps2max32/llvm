@@ -81,4 +81,9 @@ def int_vu_fcget
 def int_vu_item_index : DefaultAttrsIntrinsic<[llvm_i16_ty], [], [IntrNoMem]>;
 def int_vu_item_count : DefaultAttrsIntrinsic<[llvm_i16_ty], [], [IntrNoMem]>;
 
+// A compute program over VU data memory: its uniforms are from this quadword,
+// not from quadword 0; replaced by VUEntryLowering.
+def int_vu_uniforms_at
+    : DefaultAttrsIntrinsic<[], [llvm_i16_ty], [IntrHasSideEffects]>;
+
 } // TargetPrefix = "vu"

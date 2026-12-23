@@ -104,10 +104,14 @@ class EntryLowering {
   LLVMContext &Ctx;
   const DataLayout &DL;
   bool Vertex;
+  /// The entry's number of NumEntries compute programs over VU data memory.
+  unsigned Number, NumEntries;
   SmallVector<Slot, 8> Uniforms, Inputs, Outputs;
   uint32_t Row[4] = {0, 0, 0, 0}; // the ROW values of RowSet's fields
   unsigned RowSet = 0;
   GlobalVariable *Items = nullptr;
+  /// VU data memory, register 0 (null) or a view of it: Items is one of them.
+  SmallVector<GlobalVariable *, 4> Views;
   SmallVector<GlobalVariable *, 4> Privates;
   SmallVector<GlobalVariable *, 4> Consts; // constant tables (VUAS::Const)
   GlobalVariable *ClipPos = nullptr; // the position that the clipper cuts
@@ -122,6 +126,7 @@ class EntryLowering {
   void inlineCalls();
   void collectGlobals();
   bool usedInF(GlobalVariable &GV);
+  Value *placeUniforms(BasicBlock *Entry);
   void buildClip(IRBuilder<> &B, Function *Clipper, Value *Top, Value *Count,
                  Value *Out, Value *InAt, uint64_t ClipAt, uint64_t EmptyAt,
                  uint64_t TagAt);
@@ -131,13 +136,15 @@ class EntryLowering {
   void dropIgnoredFields(const Slot &S);
   void hoistToEntry(BasicBlock *Entry);
   void addAliasScopes(ArrayRef<Instruction *> In, ArrayRef<Instruction *> Out);
+  void addViewScopes(ArrayRef<SmallVector<Instruction *, 16>> Accesses);
   void buildGather(IRBuilder<> &B, Value *Top, Value *Out, Value *NQ, int Adc,
                    uint64_t TabAt, uint64_t IdxAt, unsigned NOut);
 
 public:
-  EntryLowering(Module &M, Function &F, bool Vertex)
-      : M(M), F(F), Ctx(M.getContext()), DL(M.getDataLayout()), Vertex(Vertex) {
-  }
+  EntryLowering(Module &M, Function &F, bool Vertex, unsigned Number,
+                unsigned NumEntries)
+      : M(M), F(F), Ctx(M.getContext()), DL(M.getDataLayout()), Vertex(Vertex),
+        Number(Number), NumEntries(NumEntries) {}
   bool run(std::string &Header);
   /// The place of everything in data memory, to compare two variants.
   std::string Layout;
@@ -198,7 +205,12 @@ void EntryLowering::collectGlobals() {
 
   for (GlobalVariable &GV : M.globals()) {
     unsigned AS = GV.getAddressSpace();
-    if (AS < VUAS::Uniform || AS > VUAS::Const || !usedInF(GV))
+    if (AS < VUAS::Uniform || AS > VUAS::Const)
+      continue;
+    // The programs of one module have one layout of uniforms and constant
+    // tables, whichever of them each uses.
+    if (!usedInF(GV) &&
+        (NumEntries == 1 || (AS != VUAS::Uniform && AS != VUAS::Const)))
       continue;
     Slot S{&GV};
     std::string Name = GV.getName().str();
@@ -301,9 +313,11 @@ void EntryLowering::collectGlobals() {
       break;
     }
     case VUAS::Items:
-      if (Items)
+      if (Items && !(Items->getMetadata("vu.memory") &&
+                     GV.getMetadata("vu.memory")))
         error("a compute program has one array of items");
       Items = &GV;
+      Views.push_back(&GV);
       break;
     case VUAS::Private:
       if (GV.getMetadata("vu.clip.any"))
@@ -451,6 +465,33 @@ static void collectAccesses(GlobalVariable *GV, const Function &F,
 /// scopes tell the pipeliner that the loads of the next vertex can pass the
 /// stores of this one. The items of a compute program are \p Out, read and
 /// written: only the loads of the uniforms pass their stores.
+/// Each view of VU data memory in a scope of its own, noalias to the others:
+/// the program promises that they have no quadword in common.
+void EntryLowering::addViewScopes(
+    ArrayRef<SmallVector<Instruction *, 16>> Accesses) {
+  if (Accesses.size() < 2)
+    return;
+  MDBuilder MDB(Ctx);
+  MDNode *Domain = MDB.createAnonymousAliasScopeDomain(F.getName());
+  SmallVector<Metadata *, 4> Scopes;
+  for (size_t K = 0; K != Accesses.size(); ++K)
+    Scopes.push_back(MDB.createAnonymousAliasScope(Domain, "view"));
+  for (auto [K, List] : enumerate(Accesses)) {
+    SmallVector<Metadata *, 4> Others(Scopes);
+    Others.erase(Others.begin() + K);
+    MDNode *Scope = MDNode::get(Ctx, {Scopes[K]});
+    MDNode *NoAlias = MDNode::get(Ctx, Others);
+    for (Instruction *I : List) {
+      I->setMetadata(LLVMContext::MD_alias_scope,
+                     MDNode::concatenate(
+                         I->getMetadata(LLVMContext::MD_alias_scope), Scope));
+      I->setMetadata(LLVMContext::MD_noalias,
+                     MDNode::concatenate(
+                         I->getMetadata(LLVMContext::MD_noalias), NoAlias));
+    }
+  }
+}
+
 void EntryLowering::addAliasScopes(ArrayRef<Instruction *> In,
                                    ArrayRef<Instruction *> Out) {
   MDBuilder MDB(Ctx);
@@ -740,6 +781,11 @@ bool EntryLowering::run(std::string &Header) {
   if (Failed)
     return true;
 
+  if (!Memory && NumEntries > 1) {
+    error("several programs in one module are compute programs over VU memory");
+    return true;
+  }
+
   // The new entry block in front of the code; allocas stay in it.
   BasicBlock *Body = &F.getEntryBlock();
   BasicBlock *Entry = BasicBlock::Create(Ctx, "vu.entry", &F, Body);
@@ -927,6 +973,16 @@ bool EntryLowering::run(std::string &Header) {
   // Uniforms after the GIF tag of the context, or from quadword 1 of memory,
   // after the item count (0 without one).
   uint64_t UniAt = Vertex || Memory ? 0 : 1;
+  bool Placed = false;
+  if (!Vertex) {
+    UniBase = placeUniforms(Entry);
+    if (UniBase && !Memory)
+      error("only a program over VU memory places its uniforms");
+    if (Failed)
+      return true;
+    Placed = UniBase;
+    B.SetInsertPoint(Entry);
+  }
   if (!UniBase)
     UniBase = B.getInt16(UniAt);
   SmallVector<Instruction *, 16> InAccesses, OutAccesses;
@@ -954,8 +1010,16 @@ bool EntryLowering::run(std::string &Header) {
   if (Items) {
     // A compute program reads and writes its items, and only reads the
     // uniforms (addAliasScopes).
-    collectAccesses(Items, F, OutAccesses);
-    replaceGlobal(Items, qwPointer(B, Items, B.getInt16(Memory ? 0 : DataQW)));
+    SmallVector<SmallVector<Instruction *, 16>, 4> ViewAccesses;
+    for (GlobalVariable *GV : Views) {
+      SmallVector<Instruction *, 16> Accesses;
+      collectAccesses(GV, F, Accesses);
+      OutAccesses.append(Accesses);
+      if (Memory && getMDInt(GV->getMetadata("vu.memory"), 0).value_or(0))
+        ViewAccesses.push_back(std::move(Accesses));
+      replaceGlobal(GV, qwPointer(B, GV, B.getInt16(Memory ? 0 : DataQW)));
+    }
+    addViewScopes(ViewAccesses);
   }
   for (IntrinsicInst *II : CountCalls) {
     II->replaceAllUsesWith(Count);
@@ -1108,7 +1172,11 @@ bool EntryLowering::run(std::string &Header) {
       H << "  /* field " << "xyzw"[S.Offset % 16 / 4] << " */";
     H << "\n";
   }
-  H << "#define " << P << "ENTRY 0  /* micro address, 64-bit units"
+  if (Placed)
+    H << "#define " << P << "UNI_QW " << UniQW
+      << "  /* uniforms, from where the program places them */\n";
+  H << "#define " << P << "ENTRY " << (NumEntries > 1 ? 2 * Number : 0)
+    << "  /* micro address, 64-bit units"
     << (Vertex ? "; MSCAL (ITOP = the context) for the first batch of a "
                  "draw, MSCNT for the others"
                : "")
@@ -1175,7 +1243,7 @@ bool EntryLowering::run(std::string &Header) {
     H << "#define " << P << "ROW {" << Row[0] << ", " << Row[1] << ", "
       << Row[2] << ", " << Row[3] << "}  /* ROW of the masked UNPACKs */\n";
   } else if (Memory) {
-    H << "#define " << P << "DATA_AT " << DataQW
+    H << "#define " << P << "DATA_AT " << (Placed ? 0 : DataQW)
       << "  /* free data memory, after the uniforms */\n";
   } else {
     H << "#define " << P << "N 0  /* the item count, field x */\n";
@@ -1234,9 +1302,57 @@ bool EntryLowering::run(std::string &Header) {
   return true;
 }
 
+/// The quadword that a program over VU memory gives for its uniforms
+/// (llvm.vu.uniforms.at, once, at the start of the program), computed in
+/// \p Entry; null without one.
+Value *EntryLowering::placeUniforms(BasicBlock *Entry) {
+  IntrinsicInst *At = nullptr;
+  for (Instruction &I : instructions(F))
+    if (auto *II = dyn_cast<IntrinsicInst>(&I);
+        II && II->getIntrinsicID() == Intrinsic::vu_uniforms_at) {
+      if (At) {
+        error("the uniforms are placed once");
+        return nullptr;
+      }
+      At = II;
+    }
+  if (!At)
+    return nullptr;
+  BasicBlock *Body = Entry->getNextNode();
+  std::function<bool(Value *)> Move = [&](Value *V) -> bool {
+    auto *I = dyn_cast<Instruction>(V);
+    if (!I)
+      return isa<Constant>(V);
+    if (I->getParent() == Entry)
+      return true;
+    auto *II = dyn_cast<IntrinsicInst>(I);
+    bool Simple = isa<BinaryOperator, CastInst>(I) ||
+                  (II && II->getIntrinsicID() == Intrinsic::vu_xitop);
+    if (I->getParent() != Body || !Simple || !all_of(I->operands(), [&](Use &U) {
+          return isa<Function>(U) || Move(U);
+        }))
+      return false;
+    I->moveBefore(*Entry, Entry->end());
+    return true;
+  };
+  Value *QW = At->getArgOperand(0);
+  if (At->getParent() != Body || !Move(QW)) {
+    error("the place of the uniforms is given at the start of the program, "
+          "from ITOP and constants");
+    return nullptr;
+  }
+  At->eraseFromParent();
+  return QW;
+}
+
 static bool lowerEntries(Module &M) {
   std::string Header;
   bool Changed = false;
+  // Several compute programs over VU data memory may be in one module.
+  unsigned NumCompute = count_if(M, [](const Function &F) {
+    return !F.isDeclaration() &&
+           F.getFnAttribute("vu-entry").getValueAsString() == "compute";
+  });
   SmallVector<Function *, 2> Entries;
   std::string FirstLayout;
   for (Function &F : M) {
@@ -1250,13 +1366,16 @@ static bool lowerEntries(Module &M) {
       continue;
     }
     // One program per module, which may have a second entry, its variant that
-    // clips ("vu-clipper"): the same shader, uniforms and layout.
+    // clips ("vu-clipper"): the same shader, uniforms and layout. Or several
+    // compute programs over VU memory.
     bool Clips = F.hasFnAttribute("vu-clipper");
-    if (Entries.size() != (Clips ? 1 : 0))
+    bool Several = NumCompute > 1 && Kind == "compute";
+    if (!Several && Entries.size() != (Clips ? 1 : 0))
       M.getContext().diagnose(
           DiagnosticInfoUnsupported(F, "VU: one entry function per module"));
+    EntryLowering L(M, F, Kind == "vertex", Entries.size(),
+                    Several ? NumCompute : 1);
     Entries.push_back(&F);
-    EntryLowering L(M, F, Kind == "vertex");
     std::string Unused;
     Changed |= L.run(Clips ? Unused : Header);
     if (!Clips)
