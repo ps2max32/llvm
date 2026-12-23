@@ -1634,6 +1634,19 @@ llvm::UnrollLoop(Loop *L, UnrollLoopOptions ULO, LoopInfo *LI,
   assert(!UnrollVerifyDomtree ||
          DT->verify(DominatorTree::VerificationLevel::Fast));
 
+  // The loop is gone: so is its heart, whose token becomes the one around the
+  // loop. Otherwise the heart, no longer in the header of a loop, may come
+  // after another convergent operation in its block.
+  if (CompletelyUnroll && ULO.Heart) {
+    auto *Heart = cast<ConvergenceControlInst>(
+        const_cast<Instruction *>(ULO.Heart));
+    std::optional<OperandBundleUse> Parent =
+        Heart->getOperandBundle(LLVMContext::OB_convergencectrl);
+    assert(Parent && "A loop heart has a parent token");
+    Heart->replaceAllUsesWith(Parent->Inputs[0]);
+    Heart->eraseFromParent();
+  }
+
   Loop *OuterL = L->getParentLoop();
   std::vector<BasicBlock *> Blocks;
   // Update LoopInfo if the loop is completely removed.

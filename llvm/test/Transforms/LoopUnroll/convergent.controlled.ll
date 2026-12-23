@@ -12,16 +12,15 @@ define i32 @full_unroll() {
 ; CHECK-NEXT:    [[ANCHOR:%.*]] = call token @llvm.experimental.convergence.anchor()
 ; CHECK-NEXT:    br label [[L3:%.*]]
 ; CHECK:       l3:
-; CHECK-NEXT:    [[TOK_LOOP:%.*]] = call token @llvm.experimental.convergence.loop() [ "convergencectrl"(token [[ANCHOR]]) ]
 ; CHECK-NEXT:    br label [[A:%.*]]
 ; CHECK:       a:
-; CHECK-NEXT:    call void @f() [ "convergencectrl"(token [[TOK_LOOP]]) ]
+; CHECK-NEXT:    call void @f() [ "convergencectrl"(token [[ANCHOR]]) ]
 ; CHECK-NEXT:    br label [[A_1:%.*]]
 ; CHECK:       a.1:
-; CHECK-NEXT:    call void @f() [ "convergencectrl"(token [[TOK_LOOP]]) ]
+; CHECK-NEXT:    call void @f() [ "convergencectrl"(token [[ANCHOR]]) ]
 ; CHECK-NEXT:    br label [[A_2:%.*]]
 ; CHECK:       a.2:
-; CHECK-NEXT:    call void @f() [ "convergencectrl"(token [[TOK_LOOP]]) ]
+; CHECK-NEXT:    call void @f() [ "convergencectrl"(token [[ANCHOR]]) ]
 ; CHECK-NEXT:    ret i32 0
 ;
 entry:
@@ -266,10 +265,9 @@ exit:
 define i32 @pragma_unroll_indivisible_trip_count() {
 ; CHECK-LABEL: @pragma_unroll_indivisible_trip_count(
 ; CHECK-NEXT:  entry:
-; CHECK-NEXT:    [[ANCHOR:%.*]] = call token @llvm.experimental.convergence.anchor()
+; CHECK-NEXT:    [[TOK_LOOP:%.*]] = call token @llvm.experimental.convergence.anchor()
 ; CHECK-NEXT:    br label [[L3:%.*]], !llvm.loop [[LOOP4]]
 ; CHECK:       l3:
-; CHECK-NEXT:    [[TOK_LOOP:%.*]] = call token @llvm.experimental.convergence.loop() [ "convergencectrl"(token [[ANCHOR]]) ]
 ; CHECK-NEXT:    call void @f() [ "convergencectrl"(token [[TOK_LOOP]]) ]
 ; CHECK-NEXT:    call void @f() [ "convergencectrl"(token [[TOK_LOOP]]) ]
 ; CHECK-NEXT:    call void @f() [ "convergencectrl"(token [[TOK_LOOP]]) ]
