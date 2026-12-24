@@ -10,7 +10,9 @@
 // scalar integer operations wider than 16 bits are done in 16 bits instead,
 // so a counter, an index or a constant from a uniform keeps working for the
 // values the VU can address. A 32-bit value that is stored or converted is
-// the 16-bit one sign-extended; a loaded one is the low half of its field.
+// the 16-bit one sign-extended; a loaded one is the low half of its field. A
+// stored one whose high half is known to be 0 is a 16-bit store: ISW, which
+// writes 0 there.
 //
 // The VU has no integer vector unit: an integer vector operation is done
 // lane by lane first (the vector is built again for the users that need
@@ -21,6 +23,7 @@
 
 #include "VU.h"
 #include "llvm/ADT/PostOrderIterator.h"
+#include "llvm/Analysis/ValueTracking.h"
 #include "llvm/IR/Constants.h"
 #include "llvm/IR/Function.h"
 #include "llvm/IR/IRBuilder.h"
@@ -277,6 +280,16 @@ bool VUNarrowInt::runOnFunction(Function &F) {
   I16 = Type::getInt16Ty(F.getContext());
   Narrow.clear();
   bool Vectors = scalarizeVectors(F);
+  SmallVector<StoreInst *, 4> SmallStores;
+  const DataLayout &DL = F.getDataLayout();
+  for (Instruction &I : instructions(F))
+    if (auto *SI = dyn_cast<StoreInst>(&I)) {
+      Value *V = SI->getValueOperand();
+      if (V->getType()->isIntegerTy(32) && isa<Instruction>(V) &&
+          SI->isSimple() &&
+          computeKnownBits(V, DL).countMinLeadingZeros() >= 16)
+        SmallStores.push_back(SI);
+    }
   // Phis first, so that every value has its narrow version when it is used.
   SmallVector<std::pair<PHINode *, PHINode *>, 8> Phis;
   for (Instruction &I : instructions(F))
@@ -305,6 +318,16 @@ bool VUNarrowInt::runOnFunction(Function &F) {
   }
   if (Old.empty())
     return Vectors;
+
+  for (StoreInst *SI : SmallStores)
+    if (Value *N = Narrow.lookup(SI->getValueOperand());
+        N && N->getType() == I16) {
+      auto *New = new StoreInst(N, SI->getPointerOperand(), /*isVolatile=*/false,
+                                SI->getAlign(), SI->getIterator());
+      New->copyMetadata(*SI, {LLVMContext::MD_tbaa, LLVMContext::MD_alias_scope,
+                              LLVMContext::MD_noalias});
+      SI->eraseFromParent();
+    }
 
   // The users that keep the wide type get the narrow value sign-extended.
   for (Instruction *I : Old) {
