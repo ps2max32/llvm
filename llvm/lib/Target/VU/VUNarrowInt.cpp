@@ -87,7 +87,8 @@ static bool isInt4Select(const Instruction &I) {
 ///    read as <8 x i16>): the low or the high half of the wide lane;
 ///  - a lane of a loaded vector: a load of the lane (ILW once narrowed);
 ///  - a lane of a vector that is built (by the scalarized operations): the
-///    scalar.
+///    scalar;
+///  - a lane of a comparison of float vectors: a comparison of the lanes.
 bool VUNarrowInt::scalarizeVectors(Function &F) {
   bool Changed = false;
   SmallVector<Instruction *, 16> Ops;
@@ -126,6 +127,28 @@ bool VUNarrowInt::scalarizeVectors(Function &F) {
     V->takeName(I);
     I->replaceAllUsesWith(V);
     I->eraseFromParent();
+    Changed = true;
+  }
+
+  // One lane of a comparison of float vectors is a comparison of that lane.
+  SmallVector<ExtractElementInst *, 4> Tests;
+  for (Instruction &I : instructions(F))
+    if (auto *EE = dyn_cast<ExtractElementInst>(&I);
+        EE && isa<FCmpInst>(EE->getVectorOperand()))
+      Tests.push_back(EE);
+  for (ExtractElementInst *EE : Tests) {
+    auto *C = cast<FCmpInst>(EE->getVectorOperand());
+    IRBuilder<> B(EE);
+    B.setFastMathFlags(C->getFastMathFlags());
+    Value *K = EE->getIndexOperand();
+    Value *New = B.CreateFCmp(C->getPredicate(),
+                              B.CreateExtractElement(C->getOperand(0), K),
+                              B.CreateExtractElement(C->getOperand(1), K));
+    New->takeName(EE);
+    EE->replaceAllUsesWith(New);
+    EE->eraseFromParent();
+    if (C->use_empty())
+      C->eraseFromParent();
     Changed = true;
   }
 

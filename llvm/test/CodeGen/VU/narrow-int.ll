@@ -217,3 +217,34 @@ define void @const_vector() {
   store <4 x i32> <i32 1, i32 2, i32 128, i32 1>, ptr inttoptr (i16 32 to ptr)
   ret void
 }
+
+; One lane of a comparison of vectors.
+define void @compare_lane() {
+; CHECK-LABEL: compare_lane:
+; CHECK:       ; %bb.0:
+; CHECK-NEXT:    nop lq.xyzw vf1, 0(vi0)
+; CHECK-NEXT:    subx.x vf1, vf0, vf1x nop
+; CHECK-NEXT:    nop nop
+; CHECK-NEXT:    nop nop
+; CHECK-NEXT:    nop nop
+; CHECK-NEXT:    nop fsand vi1, 3
+; CHECK-NEXT:    nop ibne vi1, vi0, .LBB5_2
+; CHECK-NEXT:    nop nop
+; CHECK-NEXT:  .LBB5_1: ; %a
+; CHECK-NEXT:    sub.xyzw vf1, vf0, vf0 nop
+; CHECK-NEXT:    nop sq.xyzw vf1, 1(vi0)
+; CHECK-NEXT:    nop[e] nop
+; CHECK-NEXT:    nop nop
+; CHECK-NEXT:  .LBB5_2: ; %b
+; CHECK-NEXT:    nop[e] nop
+; CHECK-NEXT:    nop nop
+  %v = load <4 x float>, ptr null
+  %c = fcmp ogt <4 x float> zeroinitializer, %v
+  %x = extractelement <4 x i1> %c, i64 0
+  br i1 %x, label %a, label %b
+a:
+  store <4 x float> zeroinitializer, ptr inttoptr (i16 16 to ptr)
+  ret void
+b:
+  ret void
+}

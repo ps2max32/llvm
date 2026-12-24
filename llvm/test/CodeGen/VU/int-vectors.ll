@@ -460,3 +460,24 @@ define void @vselect_bits() {
   call void @llvm.vu.sq(<4 x float> %r, i16 1)
   ret void
 }
+
+; The bits of one integer in the four fields (was an endless loop).
+define void @splat_bits() {
+; CHECK-LABEL: splat_bits:
+; CHECK:       ; %bb.0:
+; CHECK-NEXT:    nop ilw.x vi1, 0(vi0)
+; CHECK-NEXT:    nop mfir.x vf1, vi1
+; CHECK-NEXT:    nop mfir.y vf1, vi1
+; CHECK-NEXT:    nop mfir.z vf1, vi1
+; CHECK-NEXT:    nop mfir.w vf1, vi1
+; CHECK-NEXT:    nop sq.xyzw vf1, 1(vi0)
+; CHECK-NEXT:    nop[e] nop
+; CHECK-NEXT:    nop nop
+  %i = call i16 @llvm.vu.ilw(i16 0, i32 0)
+  %w = sext i16 %i to i32
+  %f = bitcast i32 %w to float
+  %a = insertelement <4 x float> poison, float %f, i64 0
+  %s = shufflevector <4 x float> %a, <4 x float> poison, <4 x i32> zeroinitializer
+  call void @llvm.vu.sq(<4 x float> %s, i16 1)
+  ret void
+}

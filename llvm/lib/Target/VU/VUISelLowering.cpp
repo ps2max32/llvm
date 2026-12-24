@@ -2278,9 +2278,21 @@ SDValue VUTargetLowering::PerformDAGCombine(SDNode *N,
         V = getIntConstants(Cs, DL, DAG);
       if (!V)
         return lowerUnsupported(SDValue(N, 0), DAG, "VU: integer vector");
+      // Without constants the integers first, not as elements of a v4f32: four
+      // of those would be folded back into this BUILD_VECTOR.
+      bool IntsFirst = V.isUndef();
+      for (unsigned I = 0; I != 4 && IntsFirst; ++I)
+        if (SDValue E = getIntBits(N->getOperand(I), DL, DAG)) {
+          SDValue New = getIntInsert(V, E, I, DL, DAG);
+          if (!New)
+            return lowerUnsupported(SDValue(N, 0), DAG, "VU: integer vector");
+          V = New;
+        }
       V = DAG.getNode(ISD::BITCAST, DL, MVT::v4f32, V);
       for (unsigned I = 0; I != 4; ++I)
-        if (SDValue E = N->getOperand(I); !Cs[I] && !E.isUndef())
+        if (SDValue E = N->getOperand(I);
+            !Cs[I] && !E.isUndef() &&
+            !(IntsFirst && getIntBits(E, DL, DAG)))
           V = DAG.getNode(ISD::INSERT_VECTOR_ELT, DL, MVT::v4f32, V, E,
                           DAG.getVectorIdxConstant(I, DL));
       return V;
