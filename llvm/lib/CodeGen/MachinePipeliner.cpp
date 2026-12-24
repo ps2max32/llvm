@@ -92,6 +92,7 @@
 #include <iterator>
 #include <map>
 #include <memory>
+#include <random>
 #include <sstream>
 #include <tuple>
 #include <utility>
@@ -173,6 +174,20 @@ static cl::opt<uint64_t> SwpLifetimeBudget(
     cl::desc("The work of shortening the lifetimes of one iterative modulo "
              "schedule: the evaluations of the register pressure times the "
              "square of the number of instructions"));
+
+static cl::opt<unsigned> SwpAnnealSteps(
+    "pipeliner-anneal-steps", cl::Hidden, cl::init(20000),
+    cl::desc("The number of random moves that look for an iterative modulo "
+             "schedule within the register limit, for each II, or 0"));
+
+static cl::opt<uint64_t> SwpAnnealBudget(
+    "pipeliner-anneal-budget", cl::Hidden, cl::init(0),
+    cl::desc("The number of random moves for all schedules of a loop"));
+
+static cl::opt<unsigned> SwpAttempts(
+    "pipeliner-iterative-attempts", cl::Hidden, cl::init(2),
+    cl::desc("The number of iterative modulo schedules for each II, with "
+             "other priorities, while they need too many registers"));
 
 static cl::opt<unsigned> SwpLifetimeBudgetIIs(
     "pipeliner-lifetime-budget-iis", cl::Hidden, cl::init(8),
@@ -2957,6 +2972,10 @@ void SwingSchedulerDAG::initPolicy() {
     Policy.MaxMII = SwpMaxMii;
   if (MVECodeGen.getNumOccurrences())
     Policy.UseMVE = MVECodeGen;
+  if (SwpAttempts.getNumOccurrences())
+    Policy.IterativeAttempts = SwpAttempts;
+  if (SwpAnnealBudget.getNumOccurrences())
+    Policy.AnnealMoves = SwpAnnealBudget;
   if (SwpIISearchRange.getNumOccurrences())
     Policy.IISearchRange = SwpIISearchRange;
 }
@@ -2981,13 +3000,18 @@ bool SwingSchedulerDAG::schedulePipeline(SMSchedule &Schedule) {
   // registers beyond the limit: a larger II lowers the pressure only slowly,
   // and each costs the whole budget again.
   unsigned NumOutOfBudget = 0;
-  // Keep increasing II until a valid schedule is found.
-  for (unsigned II = MII; II <= MAX_II && !scheduleFound; ++II) {
+  uint64_t AnnealSteps = Policy.AnnealMoves;
+  // Keep increasing II until a valid schedule is found, or no random moves are
+  // left.
+  for (unsigned II = SwpForceII > 0 ? MII : MII + Policy.ExtraII;
+       II <= MAX_II && !scheduleFound; ++II) {
     if (SwpLifetimeBudgetIIs && NumOutOfBudget >= SwpLifetimeBudgetIIs) {
       LLVM_DEBUG(dbgs() << "No larger II: the register pressure stays beyond "
                            "the limit\n");
       break;
     }
+    if (Policy.AnnealMoves && !AnnealSteps)
+      break;
     Schedule.reset();
     Schedule.setInitiationInterval(II);
     LLVM_DEBUG(dbgs() << "Try to schedule with " << II << "\n");
@@ -2997,8 +3021,12 @@ bool SwingSchedulerDAG::schedulePipeline(SMSchedule &Schedule) {
     bool OutOfBudget = false;
     if (Policy.UseIterativeScheduler) {
       // Without and with the values of single register classes in order;
-      // each finds schedules that the other does not.
-      for (bool KeepSingleRegOrder : {false, true}) {
+      // each finds schedules that the other does not. Then with changes to
+      // the priorities, as long as the schedules need too many registers.
+      for (unsigned Attempt = 0;
+           Attempt != std::max(Policy.IterativeAttempts, 2u); ++Attempt) {
+        if (Policy.AnnealMoves && !AnnealSteps)
+          break;
         Schedule.reset();
         Schedule.setInitiationInterval(II);
         auto Excess = [&] {
@@ -3006,13 +3034,13 @@ bool SwingSchedulerDAG::schedulePipeline(SMSchedule &Schedule) {
                                         Policy.RegPressureMargin);
         };
         scheduleFound =
-            scheduleIteratively(Schedule, II, KeepSingleRegOrder,
+            scheduleIteratively(Schedule, II, Attempt,
                                 HRPDetector ? function_ref<unsigned()>(Excess)
                                             : nullptr,
-                                &OutOfBudget) &&
+                                AnnealSteps, &OutOfBudget) &&
             (Policy.MaxStages < 0 ||
              Schedule.getMaxStageCount() <= (unsigned)Policy.MaxStages);
-        if (scheduleFound)
+        if (scheduleFound && (!Policy.AnnealMoves || !HRPDetector || !Excess()))
           break;
       }
       NI = NE;
@@ -3707,8 +3735,13 @@ static SUnit *multipleIterations(SUnit *SU, SwingSchedulerDAG *DAG) {
 /// that make a value of a single register class overlap with one of its
 /// values, and the successors and predecessors whose dependences it breaks.
 bool SwingSchedulerDAG::scheduleIteratively(
-    SMSchedule &Schedule, unsigned II, bool KeepSingleRegOrder,
-    function_ref<unsigned()> ExcessPressure, bool *OutOfBudget) {
+    SMSchedule &Schedule, unsigned II, unsigned Attempt,
+    function_ref<unsigned()> ExcessPressure, uint64_t &AnnealSteps,
+    bool *OutOfBudget) {
+  bool KeepSingleRegOrder = Attempt & 1;
+  // The same schedule in every run.
+  std::minstd_rand Random(1 + Attempt + 100 * Policy.Seed);
+  auto Pick = [&](unsigned E) { return unsigned(Random() % E); };
   // Cycle(Dst) >= Cycle(Src) + Latency.
   struct Constraint {
     SUnit *Src, *Dst;
@@ -3775,6 +3808,10 @@ bool SwingSchedulerDAG::scheduleIteratively(
         }
       }
   }
+
+  if (Attempt >= 2)
+    for (int &H : Height)
+      H += Pick(Attempt + 1);
 
   unsigned NumScheduled = 0;
   auto Unschedule = [&](SUnit *SU, const char *Reason) {
@@ -4014,77 +4051,312 @@ bool SwingSchedulerDAG::scheduleIteratively(
     int OtherCycle = 0;
   };
   uint64_t Best = Cost();
-  for (bool Changed = true; Changed && Best != 0;) {
-    Changed = false;
-    for (SUnit &SU : SUnits) {
-      if (NumPressureEvals > MaxPressureEvals) {
-        LLVM_DEBUG(dbgs() << "\tthe lifetimes are not shortened further\n");
-        if (OutOfBudget && (Best >> 32))
-          *OutOfBudget = true;
-        Changed = false;
-        break;
-      }
-      if (SU.getInstr()->isPHI())
-        continue;
-      int Old = *Schedule.getCycle(&SU);
-      Schedule.remove(&SU);
-      auto [Early, Late] = Window(SU);
-      Move BestMove{Old};
-      for (int Cycle = Early; Cycle <= Late; ++Cycle) {
-        if (Cycle == Old || Schedule.overlapsSingleRegValue(&SU, Cycle))
+  auto ReduceCost = [&] {
+    for (bool Changed = true; Changed && Best != 0;) {
+      Changed = false;
+      for (SUnit &SU : SUnits) {
+        if (NumPressureEvals > MaxPressureEvals) {
+          LLVM_DEBUG(dbgs() << "\tthe lifetimes are not shortened further\n");
+          if (OutOfBudget && (Best >> 32))
+            *OutOfBudget = true;
+          Changed = false;
+          break;
+        }
+        if (SU.getInstr()->isPHI())
           continue;
-        bool Fits = Schedule.fitsResources(&SU, Cycle);
-        // Placed even if overbooked, to see if the cycle is worth making room
-        // for.
-        Schedule.place(&SU, Cycle);
-        uint64_t NewCost = StagesFit() ? LowerCost(Best) : Best;
+        int Old = *Schedule.getCycle(&SU);
         Schedule.remove(&SU);
-        if (NewCost >= Best)
-          continue;
-        if (Fits) {
-          Best = NewCost;
-          BestMove = {Cycle};
-          continue;
-        }
-        for (SUnit &Other : SUnits) {
-          std::optional<int> OtherOld = Schedule.getCycle(&Other);
-          if (!OtherOld || Other.getInstr()->isPHI())
+        auto [Early, Late] = Window(SU);
+        Move BestMove{Old};
+        for (int Cycle = Early; Cycle <= Late; ++Cycle) {
+          if (Cycle == Old || Schedule.overlapsSingleRegValue(&SU, Cycle))
             continue;
-          Schedule.remove(&Other);
-          if (Schedule.canPlace(&SU, Cycle)) {
-            Schedule.place(&SU, Cycle);
-            auto [OtherEarly, OtherLate] = Window(Other);
-            for (int C = OtherEarly; C <= OtherLate; ++C) {
-              if (C == *OtherOld || !Schedule.canPlace(&Other, C))
-                continue;
-              Schedule.place(&Other, C);
-              if (StagesFit())
-                if (uint64_t NewCost = LowerCost(Best); NewCost < Best) {
-                  Best = NewCost;
-                  BestMove = {Cycle, &Other, C};
-                }
-              Schedule.remove(&Other);
-            }
-            Schedule.remove(&SU);
+          bool Fits = Schedule.fitsResources(&SU, Cycle);
+          // Placed even if overbooked, to see if the cycle is worth making room
+          // for.
+          Schedule.place(&SU, Cycle);
+          uint64_t NewCost = StagesFit() ? LowerCost(Best) : Best;
+          Schedule.remove(&SU);
+          if (NewCost >= Best)
+            continue;
+          if (Fits) {
+            Best = NewCost;
+            BestMove = {Cycle};
+            continue;
           }
-          Schedule.place(&Other, *OtherOld);
+          for (SUnit &Other : SUnits) {
+            std::optional<int> OtherOld = Schedule.getCycle(&Other);
+            if (!OtherOld || Other.getInstr()->isPHI())
+              continue;
+            Schedule.remove(&Other);
+            if (Schedule.canPlace(&SU, Cycle)) {
+              Schedule.place(&SU, Cycle);
+              auto [OtherEarly, OtherLate] = Window(Other);
+              for (int C = OtherEarly; C <= OtherLate; ++C) {
+                if (C == *OtherOld || !Schedule.canPlace(&Other, C))
+                  continue;
+                Schedule.place(&Other, C);
+                if (StagesFit())
+                  if (uint64_t NewCost = LowerCost(Best); NewCost < Best) {
+                    Best = NewCost;
+                    BestMove = {Cycle, &Other, C};
+                  }
+                Schedule.remove(&Other);
+              }
+              Schedule.remove(&SU);
+            }
+            Schedule.place(&Other, *OtherOld);
+          }
+        }
+        if (BestMove.Other) {
+          Schedule.remove(BestMove.Other);
+          Schedule.place(BestMove.Other, BestMove.OtherCycle);
+          LLVM_DEBUG(dbgs()
+                     << "\tSU(" << BestMove.Other->NodeNum
+                     << ") moves to cycle " << BestMove.OtherCycle << "\n");
+        }
+        Schedule.place(&SU, BestMove.Cycle);
+        if (BestMove.Cycle != Old) {
+          LLVM_DEBUG(dbgs() << "\tSU(" << SU.NodeNum << ") moves to cycle "
+                            << BestMove.Cycle << ", cost " << Best << "\n");
+          Changed = true;
         }
       }
-      if (BestMove.Other) {
-        Schedule.remove(BestMove.Other);
-        Schedule.place(BestMove.Other, BestMove.OtherCycle);
-        LLVM_DEBUG(dbgs() << "\tSU(" << BestMove.Other->NodeNum
-                          << ") moves to cycle " << BestMove.OtherCycle
-                          << "\n");
+    }
+  };
+  if (!AnnealSteps || !(Best >> 32)) {
+    ReduceCost();
+    return true;
+  }
+
+  // Single moves that lower the cost rarely get the registers within the
+  // limit, and take long to find in a large loop. Simulated annealing often
+  // does: an instruction moves to a random cycle within its dependences, or
+  // changes places with the one that is there, also when that makes the
+  // lifetimes a little longer.
+  // The registers are counted per cycle of the kernel, which is much faster
+  // than the detector, and the length of the lifetimes shows the way when no
+  // move changes the largest count.
+  struct Value {
+    SUnit *Def;
+    SmallVector<std::pair<SUnit *, int>, 4> Uses; // with the iterations between
+    const int *PSets;
+    unsigned Weight;
+  };
+  const TargetRegisterInfo *TRI = MF.getSubtarget().getRegisterInfo();
+  MachineBasicBlock *LoopBB = SUnits.front().getInstr()->getParent();
+  SmallVector<Value, 64> Values;
+  std::vector<SmallVector<unsigned, 8>> ValuesOf(N);
+  unsigned NumPSets = TRI->getNumRegPressureSets();
+  std::vector<int> Free(NumPSets);
+  for (unsigned P = 0; P != NumPSets; ++P) {
+    int Limit = RegClassInfo.getRegPressureSetLimit(P);
+    Free[P] = Limit - Limit * (int)Policy.RegPressureMargin / 100;
+  }
+  SmallSet<Register, 16> LiveIns;
+  for (SUnit &SU : SUnits) {
+    MachineInstr &MI = *SU.getInstr();
+    for (const MachineOperand &MO : MI.all_uses()) {
+      Register Reg = MO.getReg();
+      if (!Reg.isVirtual() || MRI.getVRegDef(Reg)->getParent() == LoopBB ||
+          (MI.isPHI() && Reg != getLoopPhiReg(MI, LoopBB)) ||
+          !LiveIns.insert(Reg).second)
+        continue;
+      const TargetRegisterClass *RC = MRI.getRegClass(Reg);
+      for (const int *P = TRI->getRegClassPressureSets(RC); *P != -1; ++P)
+        Free[*P] -= TRI->getRegClassWeight(RC).RegWeight;
+    }
+    if (MI.isPHI())
+      continue;
+    for (const MachineOperand &MO : MI.all_defs()) {
+      Register Reg = MO.getReg();
+      if (!Reg.isVirtual())
+        continue;
+      const TargetRegisterClass *RC = MRI.getRegClass(Reg);
+      Value V{&SU,
+              {},
+              TRI->getRegClassPressureSets(RC),
+              TRI->getRegClassWeight(RC).RegWeight};
+      SmallVector<std::pair<Register, int>, 4> Worklist = {{Reg, 0}};
+      SmallSet<Register, 4> Visited;
+      while (!Worklist.empty()) {
+        auto [R, Distance] = Worklist.pop_back_val();
+        if (!Visited.insert(R).second)
+          continue;
+        for (MachineInstr &UseMI : MRI.use_nodbg_instructions(R)) {
+          if (UseMI.getParent() != LoopBB)
+            continue;
+          if (UseMI.isPHI())
+            Worklist.push_back({UseMI.getOperand(0).getReg(), Distance + 1});
+          else if (SUnit *UseSU = getSUnit(&UseMI))
+            V.Uses.push_back({UseSU, Distance});
+        }
       }
-      Schedule.place(&SU, BestMove.Cycle);
-      if (BestMove.Cycle != Old) {
-        LLVM_DEBUG(dbgs() << "\tSU(" << SU.NodeNum << ") moves to cycle "
-                          << BestMove.Cycle << ", cost " << Best << "\n");
-        Changed = true;
+      ValuesOf[SU.NodeNum].push_back(Values.size());
+      for (auto &[UseSU, Distance] : V.Uses)
+        if (!is_contained(ValuesOf[UseSU->NodeNum], Values.size()))
+          ValuesOf[UseSU->NodeNum].push_back(Values.size());
+      Values.push_back(std::move(V));
+    }
+  }
+
+  // The registers in use in each cycle of the kernel, for each pressure set.
+  std::vector<int> CycleOf(N), Live(NumPSets * II);
+  int64_t Energy = 0;
+  constexpr int Beyond = 32;
+  auto Count = [&](const Value &V, int Sign) {
+    int Start = CycleOf[V.Def->NodeNum], End = Start;
+    for (auto &[UseSU, Distance] : V.Uses)
+      End = std::max(End, CycleOf[UseSU->NodeNum] + Distance * (int)II);
+    int Len = std::max(End - Start, 1), Slot = (Start % (int)II + II) % II;
+    Energy += Sign * Len * (int)V.Weight;
+    for (; Len > 0; --Len, Slot = Slot + 1 == (int)II ? 0 : Slot + 1)
+      for (const int *P = V.PSets; *P != -1; ++P) {
+        int &L = Live[*P * II + Slot];
+        int Before = std::max(L - Free[*P], 0);
+        L += Sign * (int)V.Weight;
+        Energy += Beyond * (std::max(L - Free[*P], 0) - Before);
+      }
+  };
+  auto CountOf = [&](ArrayRef<SUnit *> Moved, int Sign) {
+    SmallVector<unsigned, 16> Done;
+    for (SUnit *SU : Moved)
+      for (unsigned V : ValuesOf[SU->NodeNum])
+        if (!is_contained(Done, V)) {
+          Done.push_back(V);
+          Count(Values[V], Sign);
+        }
+  };
+  SmallVector<SUnit *, 64> Movable;
+  for (SUnit &SU : SUnits) {
+    CycleOf[SU.NodeNum] = *Schedule.getCycle(&SU);
+    if (!SU.getInstr()->isPHI())
+      Movable.push_back(&SU);
+  }
+  for (const Value &V : Values)
+    Count(V, 1);
+  auto IsWithin = [&] {
+    for (unsigned P = 0; P != NumPSets; ++P)
+      for (unsigned C = 0; C != II; ++C)
+        if (Live[P * II + C] > Free[P])
+          return false;
+    return true;
+  };
+  std::vector<int> Start = CycleOf;
+  auto Restore = [&](const std::vector<int> &To) {
+    for (SUnit &SU : SUnits)
+      if (Schedule.getCycle(&SU))
+        Schedule.remove(&SU);
+    for (SUnit &SU : SUnits)
+      Schedule.place(&SU, To[SU.NodeNum]);
+  };
+  bool Found = false;
+  // Not more stages than the schedule has: they make the code before and
+  // after the kernel longer.
+  unsigned Stages = Schedule.getMaxStageCount();
+  unsigned Steps = std::min<uint64_t>(SwpAnnealSteps, AnnealSteps);
+  AnnealSteps -= Steps;
+  static constexpr unsigned MostUp[] = {8, 24, 60};
+  unsigned StartUp = MostUp[Attempt / 2 % 3];
+  for (unsigned Step = 0; Step != Steps; ++Step) {
+    // The most that a move may cost, less and less.
+    int MaxUp = StartUp - StartUp * uint64_t(Step) / Steps;
+    SUnit *A = SUnits.size() ? &SUnits[Pick(N)] : nullptr;
+    int Old = CycleOf[A->NodeNum];
+    Schedule.remove(A);
+    auto [Early, Late] = Window(*A);
+    Early = std::max(Early, Old - (int)II);
+    Late = std::min(Late, Old + (int)II);
+    int Cycle = Early + (int)Pick(Late - Early + 1);
+    SUnit *B = nullptr;
+    int OldB = 0, CycleB = 0;
+    bool OK = Cycle != Old;
+    if (OK && !Schedule.fitsResources(A, Cycle)) {
+      // Change places with an instruction that is in the way.
+      OK = false;
+      unsigned First = Pick(Movable.size());
+      for (unsigned I = 0, E = Movable.size(); I != E && !OK; ++I) {
+        B = Movable[(First + I) % E];
+        if (B == A || (CycleOf[B->NodeNum] - Cycle) % (int)II != 0)
+          continue;
+        OldB = CycleOf[B->NodeNum];
+        Schedule.remove(B);
+        if (Schedule.canPlace(A, Cycle)) {
+          Schedule.place(A, Cycle);
+          auto [EarlyB, LateB] = Window(*B);
+          // The cycle of the place that A left which is closest to B's.
+          CycleB = Old + (OldB - Old) / (int)II * (int)II;
+          if (CycleB < EarlyB)
+            CycleB += II;
+          if (CycleB > LateB)
+            CycleB -= II;
+          if (CycleB >= EarlyB && CycleB <= LateB &&
+              Schedule.canPlace(B, CycleB)) {
+            Schedule.place(B, CycleB);
+            OK = true;
+            break;
+          }
+          Schedule.remove(A);
+        }
+        Schedule.place(B, OldB);
+      }
+      if (!OK)
+        B = nullptr;
+    } else if (OK) {
+      OK = !Schedule.overlapsSingleRegValue(A, Cycle);
+      if (OK)
+        Schedule.place(A, Cycle);
+    }
+    if (!OK) {
+      Schedule.place(A, Old);
+      continue;
+    }
+    SmallVector<SUnit *, 2> Moved = {A};
+    if (B)
+      Moved.push_back(B);
+    int64_t Before = Energy;
+    CountOf(Moved, -1);
+    CycleOf[A->NodeNum] = Cycle;
+    if (B)
+      CycleOf[B->NodeNum] = CycleB;
+    CountOf(Moved, 1);
+    int64_t Up = Energy - Before;
+    if (Schedule.getMaxStageCount() > Stages || Up > (int64_t)Pick(MaxUp + 1)) {
+      CountOf(Moved, -1);
+      CycleOf[A->NodeNum] = Old;
+      if (B)
+        CycleOf[B->NodeNum] = OldB;
+      CountOf(Moved, 1);
+      Schedule.remove(A);
+      if (B) {
+        Schedule.remove(B);
+        Schedule.place(B, OldB);
+      }
+      Schedule.place(A, Old);
+      continue;
+    }
+    if (Up < 0 && IsWithin()) {
+      // The order within a cycle, which the detector sees, is that of the
+      // instructions.
+      Restore(std::vector<int>(CycleOf));
+      if (ExcessPressure() == 0) {
+        LLVM_DEBUG(dbgs() << "\tregisters within the limit after " << Step
+                          << " moves\n");
+        AnnealSteps += Steps - Step;
+        Found = true;
+        break;
       }
     }
   }
+  Restore(Found ? CycleOf : Start);
+  Best = Cost();
+  if (!Found)
+    return true;
+  NumPressureEvals = 0;
+  ReduceCost();
+  // The moves back and forth change the order within a cycle.
+  if (ExcessPressure())
+    Restore(CycleOf);
   return true;
 }
 

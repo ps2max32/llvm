@@ -1,5 +1,5 @@
 ; REQUIRES: asserts
-; RUN: llc -mtriple=vu -pipeliner-lifetime-budget=1 -pipeliner-lifetime-budget-iis=3 \
+; RUN: llc -mtriple=vu -vu-schedule=1 -pipeliner-lifetime-budget=1 -pipeliner-lifetime-budget-iis=3 \
 ; RUN:   -debug-only=pipeliner -o /dev/null < %S/pipeliner-pressure.ll 2>&1 \
 ; RUN:   | FileCheck %s
 

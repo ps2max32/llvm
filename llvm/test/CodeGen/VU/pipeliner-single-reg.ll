@@ -1,8 +1,8 @@
-; RUN: llc -mtriple=vu -pass-remarks-analysis=pipeliner < %s -o /dev/null 2>&1 \
+; RUN: llc -mtriple=vu -vu-schedule=1 -pass-remarks-analysis=pipeliner < %s -o /dev/null 2>&1 \
 ; RUN:   | FileCheck %s --check-prefixes=MII,IMS
-; RUN: llc -mtriple=vu -pass-remarks-analysis=pipeliner -pipeliner-iterative=false \
+; RUN: llc -mtriple=vu -vu-schedule=1 -pass-remarks-analysis=pipeliner -pipeliner-iterative=false \
 ; RUN:   < %s -o /dev/null 2>&1 | FileCheck %s --check-prefixes=MII,SMS
-; RUN: llc -mtriple=vu -verify-machineinstrs -debug-only=pipeliner < %s \
+; RUN: llc -mtriple=vu -vu-schedule=1 -verify-machineinstrs -debug-only=pipeliner < %s \
 ; RUN:   -o /dev/null 2>&1 | FileCheck %s --check-prefix=OVERLAP
 ; REQUIRES: asserts
 

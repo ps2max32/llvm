@@ -32,6 +32,7 @@ extern "C" LLVM_EXTERNAL_VISIBILITY void LLVMInitializeVUTarget() {
   RegisterTargetMachine<VUTargetMachine> X(getTheVUTarget());
   PassRegistry &PR = *PassRegistry::getPassRegistry();
   initializeVUAsmPrinterPass(PR);
+  initializeVUChooseSchedulePass(PR);
   initializeVUDAGToDAGISelLegacyPass(PR);
   initializeVUDelaySlotFillerPass(PR);
   initializeVUFlagTestsPass(PR);
@@ -153,9 +154,13 @@ const VUSubtarget *VUTargetMachine::getSubtargetImpl(const Function &F) const {
   std::string FS =
       FSAttr.isValid() ? FSAttr.getValueAsString().str() : TargetFS;
 
-  auto &I = SubtargetMap[CPU + FS];
-  if (!I)
+  // The pipeliner asks the subtarget for its settings.
+  unsigned Schedule = isTrial() ? TrialSettings : Settings.lookup(F.getName());
+  auto &I = SubtargetMap[CPU + FS + "/" + std::to_string(Schedule)];
+  if (!I) {
     I = std::make_unique<VUSubtarget>(TargetTriple, CPU, FS, *this);
+    I->setScheduleSettings(getVUScheduleSettings()[Schedule]);
+  }
   return I.get();
 }
 
@@ -175,6 +180,8 @@ public:
   }
 
   void addIRPasses() override {
+    if (getOptLevel() != CodeGenOptLevel::None)
+      addPass(createVUChooseSchedulePass());
     // Before loop strength reduction, which would make pointer induction
     // variables of the addresses.
     addPass(createVUHLSLAdapterPass());
@@ -223,6 +230,8 @@ public:
     if (getOptLevel() != CodeGenOptLevel::None)
       addPass(createVULoopSchedulerPass());
     addPass(createVUHazardsPass());
+    if (VUScheduleCosts *Costs = getVUTargetMachine().getTrialCosts())
+      addPass(createVUMeasurePass(*Costs));
   }
 };
 } // namespace

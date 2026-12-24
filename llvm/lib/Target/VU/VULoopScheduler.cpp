@@ -775,21 +775,6 @@ renameLocalValues(MachineBasicBlock &MBB, const TargetRegisterInfo &TRI) {
 /// The last definition of each register and its cycle.
 using DefMap = DenseMap<Register, std::pair<MachineInstr *, int>>;
 
-/// Returns the words of \p MBB.
-static SmallVector<VU::Word, 32> getWords(MachineBasicBlock &MBB) {
-  SmallVector<VU::Word, 32> Words;
-  for (MachineInstr &W : MBB) {
-    if (W.isMetaInstruction())
-      continue;
-    VU::Word Word;
-    for (MachineInstr *MI : VU::getWordInstrs(W))
-      if (MI->getOpcode() != VU::DELAY_SLOT)
-        (VU::isLowerInstr(MI->getDesc()) ? Word.Lower : Word.Upper) = MI;
-    Words.push_back(Word);
-  }
-  return Words;
-}
-
 /// Returns the cycles of \p Words run once from cycle 0, stalls included.
 /// \p Defs holds the definitions before the words, at cycles below 0, and is
 /// updated with those of the words.
@@ -850,7 +835,7 @@ static void collectIncoming(MachineBasicBlock &MBB, int Offset, unsigned Depth,
   constexpr int Horizon = 32;
   for (MachineBasicBlock *Pred : MBB.predecessors()) {
     DefMap PredDefs;
-    int Cycles = getBlockCycles(getWords(*Pred), PredDefs, TII, Itin, TRI);
+    int Cycles = getBlockCycles(VU::getWords(*Pred), PredDefs, TII, Itin, TRI);
     DenseSet<Register> Later = Shadow;
     for (auto &[Reg, D] : PredDefs) {
       if (!Later.insert(Reg).second)
@@ -955,7 +940,7 @@ bool VULoopScheduler::runOnMachineFunction(MachineFunction &MF) {
     bool IsLoop = MBB.isSuccessor(&MBB);
     if (!IsLoop && !EnableBlocks)
       continue;
-    SmallVector<VU::Word, 32> Current = getWords(MBB);
+    SmallVector<VU::Word, 32> Current = VU::getWords(MBB);
     // Another block: the definitions before it that it may wait for, and
     // those of its words as they are.
     DefMap Incoming, CurrentDefs;

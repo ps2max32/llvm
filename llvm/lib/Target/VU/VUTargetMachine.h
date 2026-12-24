@@ -9,6 +9,7 @@
 #ifndef LLVM_LIB_TARGET_VU_VUTARGETMACHINE_H
 #define LLVM_LIB_TARGET_VU_VUTARGETMACHINE_H
 
+#include "VUScheduleChoice.h"
 #include "VUSubtarget.h"
 #include "llvm/CodeGen/CodeGenTargetMachineImpl.h"
 #include <optional>
@@ -18,6 +19,11 @@ namespace llvm {
 class VUTargetMachine : public CodeGenTargetMachineImpl {
   std::unique_ptr<TargetLoweringObjectFile> TLOF;
   mutable StringMap<std::unique_ptr<VUSubtarget>> SubtargetMap;
+  /// The settings of the pipeliner for each function (VUChooseSchedule).
+  StringMap<unsigned> Settings;
+  /// Those of every function, when they are tried, and where the costs go.
+  unsigned TrialSettings = 0;
+  VUScheduleCosts *TrialCosts = nullptr;
 
 public:
   VUTargetMachine(const Target &T, const Triple &TT, StringRef CPU,
@@ -26,6 +32,22 @@ public:
                   std::optional<CodeModel::Model> CM, CodeGenOptLevel OL,
                   bool JIT);
   ~VUTargetMachine() override;
+
+  bool isTrial() const { return TrialCosts; }
+  void setTrial(unsigned Settings, VUScheduleCosts &Costs) {
+    TrialSettings = Settings;
+    TrialCosts = &Costs;
+  }
+  void chooseSettings(StringRef Function, unsigned I) {
+    Settings[Function] = I;
+  }
+  VUScheduleCosts *getTrialCosts() const { return TrialCosts; }
+  MachineFunctionInfo *
+  createMachineFunctionInfo(BumpPtrAllocator &Allocator, const Function &F,
+                            const TargetSubtargetInfo *STI) const override {
+    return VUMachineFunctionInfo::create<VUMachineFunctionInfo>(Allocator, F,
+                                                                STI);
+  }
 
   const VUSubtarget *getSubtargetImpl(const Function &F) const override;
   /// A function is compiled before its callers, which keep their values in the

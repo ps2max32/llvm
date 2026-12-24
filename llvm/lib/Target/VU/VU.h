@@ -14,6 +14,7 @@
 #include "llvm/Support/CodeGen.h"
 
 namespace llvm {
+struct VUScheduleCosts;
 class FunctionPass;
 class ModulePass;
 class PassRegistry;
@@ -29,6 +30,8 @@ FunctionPass *createVUBalancePipesPass();
 FunctionPass *createVULoopAliasScopesPass();
 FunctionPass *createVUPackConstantsPass();
 FunctionPass *createVUFoldQCopiesPass();
+ModulePass *createVUChooseSchedulePass();
+FunctionPass *createVUMeasurePass(VUScheduleCosts &Costs);
 FunctionPass *createVUFoldInsertFieldPass();
 FunctionPass *createVUHazardsPass();
 FunctionPass *createVULoopCopiesPass();
@@ -41,6 +44,7 @@ FunctionPass *createVUNarrowIntPass();
 FunctionPass *createVUSinkFieldsPass();
 
 void initializeVUAsmPrinterPass(PassRegistry &);
+void initializeVUChooseSchedulePass(PassRegistry &);
 void initializeVUDAGToDAGISelLegacyPass(PassRegistry &);
 void initializeVUDelaySlotFillerPass(PassRegistry &);
 void initializeVUFlagTestsPass(PassRegistry &);

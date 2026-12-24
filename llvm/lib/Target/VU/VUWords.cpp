@@ -37,6 +37,20 @@ void VU::dropCallOperands(MachineFunction &MF) {
             MI.removeOperand(K);
 }
 
+SmallVector<VU::Word, 32> VU::getWords(MachineBasicBlock &MBB) {
+  SmallVector<VU::Word, 32> Words;
+  for (MachineInstr &W : MBB) {
+    if (W.isMetaInstruction())
+      continue;
+    VU::Word Word;
+    for (MachineInstr *MI : VU::getWordInstrs(W))
+      if (MI->getOpcode() != VU::DELAY_SLOT)
+        (VU::isLowerInstr(MI->getDesc()) ? Word.Lower : Word.Upper) = MI;
+    Words.push_back(Word);
+  }
+  return Words;
+}
+
 int VU::getLoopCycles(ArrayRef<Word> Words, const TargetInstrInfo &TII,
                       const InstrItineraryData *Itin,
                       const TargetRegisterInfo &TRI) {

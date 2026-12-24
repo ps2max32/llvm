@@ -84,6 +84,17 @@ struct MachinePipelinerPolicy {
   /// How far above the minimal initiation interval a schedule is searched
   /// for, such as one that leaves enough registers.
   unsigned IISearchRange = 10;
+  /// Added to the minimal initiation interval.
+  unsigned ExtraII = 0;
+  /// The number of iterative modulo schedules for each II, while they need too
+  /// many registers. The first two differ in the order of the values of
+  /// single register classes, the others also in the priorities.
+  unsigned IterativeAttempts = 2;
+  /// The random moves of all iterative modulo schedules of a loop to get the
+  /// registers within the limit (simulated annealing), or 0.
+  uint64_t AnnealMoves = 0;
+  /// Another seed gives other priorities and moves.
+  unsigned Seed = 0;
   /// Expand the schedule with modulo variable expansion, which unrolls the
   /// kernel instead of copying values that live longer than one iteration,
   /// where the target supports it (PipelinerLoopInfo::isMVEExpanderSupported).
@@ -468,10 +479,9 @@ private:
   void computeNodeOrder(NodeSetType &NodeSets);
   void checkValidNodeOrder(const NodeSetType &Circuits) const;
   bool schedulePipeline(SMSchedule &Schedule);
-  bool scheduleIteratively(SMSchedule &Schedule, unsigned II,
-                           bool KeepSingleRegOrder,
-                           function_ref<unsigned()> ExcessPressure = nullptr,
-                           bool *OutOfBudget = nullptr);
+  bool scheduleIteratively(SMSchedule &Schedule, unsigned II, unsigned Attempt,
+                           function_ref<unsigned()> ExcessPressure,
+                           uint64_t &AnnealSteps, bool *OutOfBudget);
   bool computeDelta(const MachineInstr &MI, int &Delta) const;
   MachineInstr *findDefInLoop(Register Reg);
   bool canUseLastOffsetValue(MachineInstr *MI, unsigned &BasePos,

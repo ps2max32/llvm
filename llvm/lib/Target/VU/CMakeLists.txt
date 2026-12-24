@@ -17,6 +17,7 @@ add_public_tablegen_target(VUCommonTableGen)
 
 add_llvm_target(VUCodeGen
   VUAsmPrinter.cpp
+  VUChooseSchedule.cpp
   VUDelaySlotFiller.cpp
   VUEntryLowering.cpp
   VUFlagTests.cpp

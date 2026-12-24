@@ -12,6 +12,7 @@
 #include "VUFrameLowering.h"
 #include "VUISelLowering.h"
 #include "VUInstrInfo.h"
+#include "VUScheduleChoice.h"
 #include "VUSelectionDAGInfo.h"
 #include "llvm/CodeGen/TargetSubtargetInfo.h"
 
@@ -30,6 +31,7 @@ class VUSubtarget : public VUGenSubtargetInfo {
   VUTargetLowering TLInfo;
   VUSelectionDAGInfo TSInfo;
   InstrItineraryData InstrItins;
+  VUScheduleSettings Schedule = {};
 
   VUSubtarget &initializeSubtargetDependencies(StringRef CPU, StringRef FS);
 
@@ -41,6 +43,8 @@ public:
   void ParseSubtargetFeatures(StringRef CPU, StringRef TuneCPU, StringRef FS);
 
   bool hasVU1() const { return HasVU1; }
+
+  void setScheduleSettings(const VUScheduleSettings &S) { Schedule = S; }
 
   // Schedule before and after register allocation, then bundle upper and
   // lower instructions into micro instruction words (VUPacketizer).

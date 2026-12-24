@@ -1,5 +1,5 @@
 ; REQUIRES: asserts
-; RUN: llc -mtriple=vu -vu-acc-order=false -debug-only=vu-loop-scheduler \
+; RUN: llc -mtriple=vu -vu-schedule=1 -vu-acc-order=false -debug-only=vu-loop-scheduler \
 ; RUN:   -o /dev/null < %s 2>&1 \
 ; RUN:   | FileCheck %s
 

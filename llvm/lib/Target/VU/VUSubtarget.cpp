@@ -60,6 +60,12 @@ void VUSubtarget::overridePipelinerPolicy(
   // more is still much faster at a somewhat larger initiation interval than
   // not pipelined.
   Policy.IISearchRange = 40;
+  // Which search gives the shortest loop in the end differs from loop to loop
+  // (VUChooseSchedule).
+  Policy.AnnealMoves = Schedule.AnnealMoves;
+  Policy.IterativeAttempts = Schedule.Attempts;
+  Policy.ExtraII = Schedule.ExtraII;
+  Policy.Seed = Schedule.Seed;
 }
 
 namespace {

@@ -8,6 +8,7 @@
 
 #include "VUInstrInfo.h"
 #include "MCTargetDesc/VUMCTargetDesc.h"
+#include "VUScheduleChoice.h"
 #include "VUSelectionDAGInfo.h"
 #include "VUSubtarget.h"
 #include "llvm/CodeGen/DFAPacketizer.h"
@@ -16,6 +17,7 @@
 #include "llvm/CodeGen/MachinePipeliner.h"
 #include "llvm/CodeGen/MachineRegisterInfo.h"
 #include "llvm/IR/Constants.h"
+#include "llvm/IR/DiagnosticInfo.h"
 #include "llvm/Support/CommandLine.h"
 #include "llvm/Support/ErrorHandling.h"
 
@@ -91,6 +93,12 @@ void VUInstrInfo::copyPhysReg(MachineBasicBlock &MBB,
   report_fatal_error("VU: unsupported register copy");
 }
 
+static void reportSpill(const MachineBasicBlock &MBB) {
+  const Function &F = MBB.getParent()->getFunction();
+  F.getContext().diagnose(
+      DiagnosticInfoUnsupported(F, "VU: spill of an ACC or Q value"));
+}
+
 // Spill slots are quadwords at the top of VU data memory, addressed from VI0
 // (see VURegisterInfo::eliminateFrameIndex). A VI register is stored in field
 // x.
@@ -108,8 +116,10 @@ void VUInstrInfo::storeRegToStackSlot(
         .setMIFlags(Flags);
     return;
   }
-  if (!VU::VFRegClass.hasSubClassEq(RC))
-    report_fatal_error("VU: spill of an ACC or Q value");
+  if (!VU::VFRegClass.hasSubClassEq(RC)) {
+    reportSpill(MBB);
+    return;
+  }
   BuildMI(MBB, MBBI, DL, get(VU::SQ))
       .addImm(15)
       .addReg(SrcReg, getKillRegState(isKill))
@@ -133,8 +143,10 @@ void VUInstrInfo::loadRegFromStackSlot(MachineBasicBlock &MBB,
         .setMIFlags(Flags);
     return;
   }
-  if (!VU::VFRegClass.hasSubClassEq(RC))
-    report_fatal_error("VU: spill of an ACC or Q value");
+  if (!VU::VFRegClass.hasSubClassEq(RC)) {
+    reportSpill(MBB);
+    return;
+  }
   BuildMI(MBB, MBBI, DL, get(VU::LQ), DestReg)
       .addImm(15)
       .addFrameIndex(FrameIdx)
@@ -479,6 +491,9 @@ class VUPipelinerLoopInfo : public TargetInstrInfo::PipelinerLoopInfo {
   /// The accepted schedule keeps values longer than one iteration, and the
   /// kernel is unrolled for them instead of copying them.
   bool UseMVE = false;
+  /// The fewest words for the instructions of the accepted schedule.
+  unsigned MinWords = 0;
+  bool HasKernel = false;
 
 public:
   VUPipelinerLoopInfo(ArrayRef<const MachineInstr *> CondDefs,
@@ -531,6 +546,16 @@ void VUPipelinerLoopInfo::createRemainingIterationsGreaterCondition(
   const TargetInstrInfo &TII = *MF.getSubtarget().getInstrInfo();
   const DebugLoc &DL = Counter->Update->getDebugLoc();
   auto NewVI = [&] { return MRI.createVirtualRegister(&VU::VIRegClass); };
+
+  // The loop itself stays for the iterations that the kernel leaves. The
+  // expander asks for the condition of the kernel first after that before the
+  // loop, for as many iterations as the kernel has, less one.
+  auto &Info = *MF.getInfo<VUMachineFunctionInfo>();
+  Info.Rest[Counter->Update->getParent()] = true;
+  if (!LastStage0Insts.empty() && !HasKernel) {
+    HasKernel = true;
+    Info.Kernels[&MBB] = {(unsigned)TC + 1, MinWords};
+  }
 
   Register V;
   if (LastStage0Insts.empty()) {
@@ -743,6 +768,7 @@ bool VUPipelinerLoopInfo::isScheduleAcceptable(SwingSchedulerDAG &SSD,
       SSD.MF.getSubtarget<VUSubtarget>().hasVU1() ? 2048 / 4 : 512 / 4;
   bool CopiesFree = Upper >= II && Lower + Copies <= II && !CopyStartsGroup;
   bool CopiesRoom = Upper <= II && 4 * (Lower + Copies) <= 3 * II;
+  MinWords = std::max(Upper, Lower);
   UseMVE = Copies && !CopiesFree && Counter && Words <= Budget &&
            !(CopiesRoom && ExpanderUnroll > Unroll);
   if (!UseMVE)
@@ -757,7 +783,12 @@ bool VUPipelinerLoopInfo::isScheduleAcceptable(SwingSchedulerDAG &SSD,
       dbgs() << " with " << Copies << " copies";
     dbgs() << "\n";
   });
-  return Upper <= II && Lower <= II;
+  if (Upper > II || Lower > II)
+    return false;
+  auto &Info = *SSD.MF.getInfo<VUMachineFunctionInfo>();
+  Info.MinCycles =
+      Info.MinCycles ? std::min(Info.MinCycles, MinWords) : MinWords;
+  return true;
 }
 
 /// The cost of a schedule is the number of copies. The copies of pointers do

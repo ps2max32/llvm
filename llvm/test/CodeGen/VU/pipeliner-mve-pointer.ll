@@ -1,5 +1,5 @@
 ; REQUIRES: asserts
-; RUN: llc -mtriple=vu -mcpu=vu1 -O3 -debug-only=vu-instr-info,vu-loop-scheduler \
+; RUN: llc -mtriple=vu -vu-schedule=1 -mcpu=vu1 -O3 -debug-only=vu-instr-info,vu-loop-scheduler \
 ; RUN:   -o /dev/null < %s 2>&1 | FileCheck %s
 
 ; The vertex loop of maxsdk's mscei.hlsl (VU1). At II 21 three values live

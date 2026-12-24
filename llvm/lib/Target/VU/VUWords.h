@@ -43,6 +43,9 @@ void dropCallOperands(MachineFunction &MF);
 /// meta instructions.
 SmallVector<MachineInstr *, 2> getWordInstrs(MachineInstr &W);
 
+/// Returns the words of \p MBB.
+SmallVector<Word, 32> getWords(MachineBasicBlock &MBB);
+
 /// Returns the cycles of an iteration of the single block loop \p Words,
 /// stalls included.
 int getLoopCycles(ArrayRef<Word> Words, const TargetInstrInfo &TII,
