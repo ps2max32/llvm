@@ -67,8 +67,6 @@ namespace VUAS {
 enum : unsigned {
   Memory = 0,
   Uniform = 1,
-  Input = 2,
-  Output = 3,
   Items = 4,
   Private = 5,
   Const = 6, // constant tables (VUHLSLAdapter), written by the EE

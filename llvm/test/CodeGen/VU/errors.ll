@@ -9,14 +9,9 @@
 ; RUN: not llc -mtriple=vu %t/shift.ll -o /dev/null 2>&1 | FileCheck %s --check-prefix=SHIFT
 ; RUN: not llc -mtriple=vu %t/div.ll -o /dev/null 2>&1 | FileCheck %s --check-prefix=DIV
 ; RUN: not llc -mtriple=vu %t/half.ll -o /dev/null 2>&1 | FileCheck %s --check-prefix=HALF
-; RUN: not llc -mtriple=vu %t/room.ll -o /dev/null 2>&1 | FileCheck %s --check-prefix=ROOM
-; RUN: not llc -mtriple=vu %t/indexed-carry.ll -o /dev/null 2>&1 | FileCheck %s --check-prefix=ICARRY
-; RUN: not llc -mtriple=vu %t/indexed-bytes.ll -o /dev/null 2>&1 | FileCheck %s --check-prefix=IBYTES
-; RUN: not llc -mtriple=vu %t/indexed-buffer.ll -o /dev/null 2>&1 | FileCheck %s --check-prefix=IBUF
-; RUN: not llc -mtriple=vu %t/contexts.ll -o /dev/null 2>&1 | FileCheck %s --check-prefix=CTX
-; RUN: not llc -mtriple=vu %t/contexts-room.ll -o /dev/null 2>&1 | FileCheck %s --check-prefix=CTXROOM
-; RUN: not llc -mtriple=vu %t/row-float.ll -o /dev/null 2>&1 | FileCheck %s --check-prefix=ROWFLOAT
-; RUN: not llc -mtriple=vu %t/row-two.ll -o /dev/null 2>&1 | FileCheck %s --check-prefix=ROWTWO
+; RUN: not llc -mtriple=vu %t/vertex.ll -o /dev/null 2>&1 | FileCheck %s --check-prefix=VERTEX
+; RUN: not llc -mtriple=vu %t/two.ll -o /dev/null 2>&1 | FileCheck %s --check-prefix=TWO
+; RUN: not llc -mtriple=vu %t/space.ll -o /dev/null 2>&1 | FileCheck %s --check-prefix=SPACE
 
 ; ARGS: error: {{.*}} VU: micro programs take no arguments
 ; RET:  error: {{.*}} VU: micro programs do not return a value
@@ -28,14 +23,9 @@
 ; SHIFT: error: {{.*}} VU: shift by a variable
 ; DIV:  error: {{.*}} VU: integer division by a variable
 ; HALF: error: {{.*}} VU: 16-bit load from the high half of a field
-; ROOM: error: {{.*}} VU: the buffer of 3 quadwords has no room for a batch
-; ICARRY: error: {{.*}} VU: an indexed vertex program cannot carry prev from vertex to vertex
-; IBUF: error: {{.*}} VU: an indexed vertex program sizes its buffers itself
-; CTX: error: {{.*}} VU: a vertex program has one or two contexts
-; CTXROOM: error: {{.*}} VU: two buffers of 400 quadwords, 2 contexts of 201 and 0 for spills do not fit VU1 data memory
-; IBYTES: error: {{.*}} VU: 130 vertices of 2 outputs are too many for byte indices
-; ROWFLOAT: error: {{.*}} VU: input st: a field value needs an integer vector with more fields than its format v2_32
-; ROWTWO: error: {{.*}} VU: input b: field z has another value in another input
+; VERTEX: error: {{.*}} VU: "vu-entry" is "compute"
+; TWO:  error: {{.*}} VU: several programs in one module are compute programs over VU memory
+; SPACE: error: {{.*}} VU: global a is in an unknown address space
 
 ;--- args.ll
 define void @f(i16 %a) {
@@ -132,117 +122,26 @@ define void @f() {
   ret void
 }
 
-;--- indexed-carry.ll
-; A value carried from vertex to vertex: the vertices of an indexed program
-; are not drawn in the order they are transformed.
-@pos = external addrspace(2) global <4 x float>, !vu.input !0
-@xyz2 = external addrspace(3) global <4 x float>, !vu.output !1
-@prev = internal addrspace(5) global <4 x float> zeroinitializer, !vu.carry !2
-define void @f() "vu-entry"="vertex" "vu-indexed"="16" {
-  %p = load <4 x float>, ptr addrspace(2) @pos
-  %q = load <4 x float>, ptr addrspace(5) @prev
-  store <4 x float> %p, ptr addrspace(5) @prev
-  %s = fadd <4 x float> %p, %q
-  store <4 x float> %s, ptr addrspace(3) @xyz2
-  ret void
-}
-!0 = !{i32 0, !"v4_32"}
-!1 = !{i32 0, !"xyz2"}
-!2 = !{}
-
-;--- indexed-bytes.ll
-; An index is a byte: 130 vertices of 2 quadwords do not fit (and the table
-; leaves the buffers too small, too).
-@pos = external addrspace(2) global <4 x float>, !vu.input !0
-@rgbaq = external addrspace(3) global <4 x float>, !vu.output !1
-@xyz2 = external addrspace(3) global <4 x float>, !vu.output !2
-define void @f() "vu-entry"="vertex" "vu-indexed"="130" {
-  %p = load <4 x float>, ptr addrspace(2) @pos
-  store <4 x float> %p, ptr addrspace(3) @rgbaq
-  store <4 x float> %p, ptr addrspace(3) @xyz2
-  ret void
-}
-!0 = !{i32 0, !"v4_32"}
-!1 = !{i32 0, !"rgbaq"}
-!2 = !{i32 1, !"xyz2"}
-
-;--- room.ll
-; A buffer too small for a batch: the error, and no crash in the passes after
-; the entry lowering.
-@pos = external addrspace(2) global <4 x float>, !vu.input !0
-@xyz2 = external addrspace(3) global <4 x float>, !vu.output !1
-define void @f() "vu-entry"="vertex" "vu-buffer-qw"="3" {
-  %p = load <4 x float>, ptr addrspace(2) @pos
-  store <4 x float> %p, ptr addrspace(3) @xyz2
-  ret void
-}
-!0 = !{i32 0, !"v4_32"}
-!1 = !{i32 0, !"xyz2"}
-
-;--- indexed-buffer.ll
-; The layout of an indexed program sets the size of its buffers.
-@pos = external addrspace(2) global <4 x float>, !vu.input !0
-@xyz2 = external addrspace(3) global <4 x float>, !vu.output !1
-define void @f() "vu-entry"="vertex" "vu-indexed"="16" "vu-buffer-qw"="256" {
-  %p = load <4 x float>, ptr addrspace(2) @pos
-  store <4 x float> %p, ptr addrspace(3) @xyz2
-  ret void
-}
-!0 = !{i32 0, !"v4_32"}
-!1 = !{i32 0, !"xyz2"}
-
-;--- contexts.ll
-@pos = external addrspace(2) global <4 x float>, !vu.input !0
-@xyz2 = external addrspace(3) global <4 x float>, !vu.output !1
-define void @f() "vu-entry"="vertex" "vu-contexts"="3" {
-  %p = load <4 x float>, ptr addrspace(2) @pos
-  store <4 x float> %p, ptr addrspace(3) @xyz2
-  ret void
-}
-!0 = !{i32 0, !"v4_32"}
-!1 = !{i32 0, !"xyz2"}
-
-;--- contexts-room.ll
-; The contexts take their room from the buffers.
-@m = external addrspace(1) global [200 x <4 x float>], !vu.uniform !2
-@pos = external addrspace(2) global <4 x float>, !vu.input !0
-@xyz2 = external addrspace(3) global <4 x float>, !vu.output !1
-define void @f() "vu-entry"="vertex" "vu-buffer-qw"="400" {
-  %q = getelementptr <4 x float>, ptr addrspace(1) @m, i16 199
-  %m = load <4 x float>, ptr addrspace(1) %q
-  %p = load <4 x float>, ptr addrspace(2) @pos
-  %r = fadd <4 x float> %p, %m
-  store <4 x float> %r, ptr addrspace(3) @xyz2
-  ret void
-}
-!0 = !{i32 0, !"v4_32"}
-!1 = !{i32 0, !"xyz2"}
-!2 = !{i32 0}
-
-;--- row-float.ll
-@st = external addrspace(2) global <3 x float>, !vu.input !0
-@xyz2 = external addrspace(3) global <4 x float>, !vu.output !1
+;--- vertex.ll
+; The program around a vertex shader is written in HLSL (VUEntryABI.md).
 define void @f() "vu-entry"="vertex" {
-  %p = load <3 x float>, ptr addrspace(2) @st
-  %p4 = shufflevector <3 x float> %p, <3 x float> poison, <4 x i32> <i32 0, i32 1, i32 2, i32 poison>
-  store <4 x float> %p4, ptr addrspace(3) @xyz2
   ret void
 }
-!0 = !{i32 0, !"v2_32_f1"}
-!1 = !{i32 0, !"xyz2"}
 
-;--- row-two.ll
-@a = external addrspace(2) global <3 x i32>, !vu.input !0
-@b = external addrspace(2) global <3 x i32>, !vu.input !1
-@xyz2 = external addrspace(3) global <4 x i32>, !vu.output !2
-define void @f() "vu-entry"="vertex" {
-  %a = load <3 x i32>, ptr addrspace(2) @a
-  %b = load <3 x i32>, ptr addrspace(2) @b
-  %s = add <3 x i32> %a, %b
-  %s4 = shufflevector <3 x i32> %s, <3 x i32> poison, <4 x i32> <i32 0, i32 1, i32 2, i32 poison>
-  store <4 x i32> %s4, ptr addrspace(3) @xyz2
+;--- two.ll
+@x = external addrspace(4) global [0 x <4 x float>]
+define void @f() "vu-entry"="compute" {
+  store <4 x float> zeroinitializer, ptr addrspace(4) @x
   ret void
 }
-!0 = !{i32 0, !"v2_16_f1"}
-!1 = !{i32 1, !"v2_16_f2"}
-!2 = !{i32 0, !"xyz2"}
+define void @g() "vu-entry"="compute" {
+  store <4 x float> zeroinitializer, ptr addrspace(4) @x
+  ret void
+}
+
+;--- space.ll
+@a = external addrspace(2) global <4 x float>
+define void @f() "vu-entry"="compute" {
+  store <4 x float> zeroinitializer, ptr addrspace(2) @a
+  ret void
+}

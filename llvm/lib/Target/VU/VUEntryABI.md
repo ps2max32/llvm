@@ -15,25 +15,24 @@ again in `llc` (it does nothing for an entry that is already lowered).
 
 ```llvm
 define void @lvl2() #0 { ... }
-attributes #0 = { "vu-entry"="vertex" }
+attributes #0 = { "vu-entry"="compute" }
 ```
 
-* `"vu-entry"="vertex"`: a VU1 vertex program. The code is for one vertex.
-* `"vu-entry"="compute"`: a VU0 or VU1 program over items. The code is for one
+* `"vu-entry"="compute"`: a VU0 or VU1 program. Over items, the code is for one
   item if it calls `llvm.vu.item.index`; otherwise it runs once per batch and
-  loops over the items itself (`llvm.vu.item.count`).
+  loops over the items itself (`llvm.vu.item.count`). Over VU memory it is the
+  whole program. The program around a vertex shader, with its double buffer,
+  contexts and GIF packets, is one over VU memory: maxsdk's `tools/vushell.py`
+  writes it in HLSL (maxsdk's docs/hlsl.md has its layout).
 * Calls are inlined. The function takes no arguments and returns `void`.
 
 Other attributes:
 
 | Attribute | Meaning | Default |
 |---|---|---|
-| `"target-cpu"` | `vu0` or `vu1` (vertex programs: `vu1`) | `vu1` |
-| `"vu-buffer-qw"` | size of each of the two VU1 buffers of a vertex program | what the contexts and spills leave, / 2 |
-| `"vu-contexts"` | contexts of a vertex program: 1 or 2 | 2 |
+| `"target-cpu"` | `vu0` or `vu1` | `vu1` |
 | `"vu-spill-qw"` | quadwords at the top of data memory for spilled registers | 0 |
 | `"vu-header-prefix"` | prefix of the header's macro names | `VU_` |
-| `"vu-indexed"` | an indexed vertex program of this many vertices per batch | 0 (not indexed) |
 
 ## Pointers and memory
 
@@ -48,25 +47,12 @@ constant offset selects the fields: `float`, `<2 x float>`, `<3 x float>`,
 
 | AS | Kind | Metadata | Becomes |
 |---|---|---|---|
-| 1 | uniform | `!vu.uniform !{i32 <byte offset>}` | a fixed place in the uniforms (of the context, for a vertex program); read only |
-| 2 | vertex input | `!vu.input !{i32 <order>, !"<format>"}` | quadword `order` of the vertex's inputs |
-| 3 | vertex output | `!vu.output !{i32 <order>, !"<GIF register>"}` | quadword `order` of the vertex's GIF registers |
+| 1 | uniform | `!vu.uniform !{i32 <byte offset>}` | a fixed place in the uniforms; read only |
 | 4 | items | `[0 x T]`, `sizeof(T)` a multiple of 16 | the items of a compute batch; with `!vu.memory !{}` VU data memory itself, from quadword 0 (T a quadword) |
 | 5 | private | `!vu.carry !{}` keeps the value from item to item | a register (an alloca, promoted) |
+| 6 | constant table | `[n x <4 x i32>]`, with an initializer | quadwords under the spills, which the EE writes from the header's `CONST` |
 
 A private global without `!vu.carry` starts each item with its initializer.
-
-Formats (UNPACK, `vn_vl`; a `u` suffix zero-extends): `s32 s16 s8 v2_32 v2_16
-v2_8 v3_32 v3_16 v3_8 v4_32 v4_16 v4_8 v4_5`. The program reads one quadword
-per input: UNPACK has already turned the format into four 32-bit fields
-(floats for `_32`, integers otherwise). A float vector input with more fields
-than a `_32` format gives (`<3 x float>` from `v2_32`) has the others set to
-1.0 by the VIF (the header's STMASK for the input; COL is 1.0): the program
-loads them like the others.
-
-GIF registers (PACKED): `rgbaq st uv xyzf2 xyz2 fog xyzf3 xyz3`. The fields
-that PACKED mode does not read are undefined in the stores of float outputs:
-w of `st`, z and w of `uv`, x, y and z of `fog`.
 
 ## Intrinsics
 
@@ -74,7 +60,7 @@ w of `st`, z and w of `uv`, x, y and z of `fog`.
 |---|---|
 | `i16 @llvm.vu.item.index()` | the index of the item in the batch |
 | `i16 @llvm.vu.item.count()` | the number of items in the batch |
-| `void @llvm.vu.yield()` | the end of a run (E bit); MSCNT continues after it with the registers kept (made by the entry lowering) |
+| `void @llvm.vu.yield()` | the end of a run (E bit); MSCNT continues after it with the registers kept |
 | `void @llvm.vu.clip(<4 x float> v, <4 x float> w)` | CLIPw.xyz: judges x, y, z of `v` against ±\|w.w\|; the clipping flags keep the last four judgements (six bits each, the last in bits 0-5) |
 | `i16 @llvm.vu.fcand(i32 immarg mask)` | FCAND: 1 when the clipping flags and `mask` (24 bits) have a bit in common, else 0 |
 | `i16 @llvm.vu.fcor(i32 immarg mask)` | FCOR: 1 when the clipping flags and `mask` together have all 24 bits set, else 0 |
@@ -89,82 +75,6 @@ the distance).
 
 ## Layouts
 
-**Contexts** (vertex programs): what a draw sets once. `NCTX` of them, `CTX_QW`
-quadwords each, from `CTX_AT`:
-
-```
-0                GIF tag (PRIM, FLG, NREG, REGS, EOP; NLOOP 0)
-1 ...            uniforms (UNI_QW quadwords)
-```
-
-The EE writes a context once per draw and names it with ITOP. With two (the
-default) the EE uses them by turns, one per draw that has batches: VIF1 gets
-to the context of draw d + 2 after the MSCAL of draw d + 1, which waits until
-the batches of draw d have ended, so a context is not written while a batch
-reads it. With one, the EE puts a FLUSHE in front of it: the batches of the
-draw before end first.
-
-**Runs.** The first batch of a draw starts the program with MSCAL `ENTRY`:
-the init loads the uniforms of the context at ITOP into registers, then the
-batch runs. A batch ends with XGKICK and `llvm.vu.yield` (an E bit in the
-middle of the program); the other batches of the draw start with MSCNT, which
-continues after it, with the registers as the batch before left them, at the
-start of the next batch. Each batch is one MSCAL or MSCNT, so the batches
-take the two buffers by turns. Each batch reads the context's GIF tag again
-(at ITOP: MSCNT sets ITOP from ITOPS as MSCAL does).
-
-**Vertex program** (VU1, double buffered: VIF1 BASE 0, OFFSET `BUF_QW`), at
-XTOP:
-
-```
-0                counts (from the EE): x the vertex count
-IN_AT ...        inputs, ITEM_QW quadwords per vertex
-OUT_AT           GIF tag (the context's, with NLOOP = the vertex count)
-OUT_AT + 1 ...   outputs, OUT_QW quadwords per vertex
-```
-
-The program ends with XGKICK of the outputs. `MAX_N` vertices fit a buffer;
-batches start at multiples of `ALIGN` vertices, because UNPACK ends on a
-quadword of every input stream.
-
-**Indexed vertex program** (`"vu-indexed"="N"`): the code runs once for each
-of the N vertices of a batch, in the order of the inputs, and writes the
-outputs into a table; a gather then copies the outputs of each index into the
-GIF packet, so a vertex that strips or triangles share is transformed once.
-Each of the two buffers (VIF1 BASE 0, OFFSET `BUF_QW`, which the layout sets)
-has, at XTOP:
-
-```
-0                counts (from the EE): x vertices, z index quadwords,
-                 w indices (the packet's NLOOP)
-IN_AT ...        inputs, ITEM_QW quadwords per vertex
-IDX_AT ...       indices: UNPACK V4-8U, four to a quadword (sent as whole
-                 quadwords of 16 bytes); each is the vertex times OUT_QW
-```
-
-and above both buffers, shared by the batches:
-
-```
-OUT_AT           GIF tag (copied by the program)
-OUT_AT + 1 ...   outputs, OUT_QW quadwords per index (MAX_I of them)
-EMPTY_AT         an empty GIF tag (NLOOP 0, EOP), written by the program
-CTX_AT ...       the contexts
-TAB_AT ...       the table: OUT_QW quadwords per vertex
-                 (then the spills)
-```
-
-After the vertex loop the program sends the empty tag: XGKICK waits until
-the GIF has read the packet of the batch before, so the gather can write the
-one packet. The GIF reads a packet while the next batch's vertex loop runs.
-The table is one for
-both buffers: a batch writes and reads it before its XGKICK. Indices are
-bytes: (N − 1) × OUT_QW ≤ 255. The index list may end with up to 3 more
-indices than NLOOP (their outputs land after the packet), and strips restart
-by repeating vertices (degenerate triangles); any primitive works, the gather
-does not look at it. `SV_VertexID` is the vertex's number in the batch. A
-private global with `!vu.carry` is an error: the vertices are not drawn in
-the order they are transformed; so is `"vu-buffer-qw"`.
-
 **Compute program**, from quadword 0:
 
 ```
@@ -174,31 +84,26 @@ SIZE ...   the items, ITEM_QW quadwords each (sent and read back in place)
 ```
 
 **Compute program over VU memory** (items with `!vu.memory`): the uniforms are
-from quadword 0, or from `llvm.vu.uniforms.at`, and the rest is the program's, which does its own buffers
-(XTOP), packets (XGKICK) and batches. There is no item count: the item
-intrinsics are an error. The uniforms are read at the start of the program, not after a yield, and the program does not write them through the memory. A
-module may have several of these programs. They have one layout of uniforms and
-constant tables; the code starts with a jump to each, and `VU_<NAME>_ENTRY` of
-program k is 2 k. The memory may have views, globals with `!vu.memory !{i32 k}`,
-k > 0, at the same addresses: the program promises that two views have no
-quadword in common, so their loads and stores get alias scopes. A global without
-a k may alias all.
+from quadword 0, or from `llvm.vu.uniforms.at`, and the rest is the program's,
+which does its own buffers (XTOP), packets (XGKICK) and batches. There is no
+item count: the item intrinsics are an error. The uniforms are read at the
+start of the program, not after a yield, and the program does not write them
+through the memory. A module may have several of these programs. They have one
+layout of uniforms and constant tables; the code starts with a jump to each,
+and `VU_<NAME>_ENTRY` of program k is 2 k. The memory may have views, globals
+with `!vu.memory !{i32 k}`, k > 0, at the same addresses: the program promises
+that two views have no quadword in common, so their loads and stores get alias
+scopes. A global without a k may alias all.
 
 ## The header
 
-The macros (prefix `VU_` and the entry's name in upper case, `VU_LVL2_...`)
-are the ones maxsdk's `MX_VU_SHADER` and `MX_VU_KERNEL` read: for a vertex
-program `ENTRY BUF_QW UNI_QW CTX_AT CTX_QW NCTX ITEM_QW OUT_QW MAX_N ALIGN
-COUNTS IN_AT OUT_AT NREG REGS NIN IN_<input> INPUTS`, for an indexed one also
-`INDEXED MAX_I EMPTY_AT TAB_AT IDX_AT` (OUT_AT is then an address of data
-memory, not of the buffer), for a compute program `N <items> SIZE ENTRY
-ITEM_QW FORMAT DBUF` (over VU memory only `ENTRY` and `DATA_AT`, the first
-quadword after the uniforms), and for both the quadword of each uniform (`<uniform>`:
-from 0 in the uniforms of a vertex program, in data memory for a compute
-program; with its field in a comment if it does not start a quadword) and `SPILL_QW`.
-`INPUTS` has one `{format, unsigned, bytes, STMASK}` per input; STMASK is 0,
-or the mask that fills the fields of 1.0 from COL (the EE sets COL to 1.0 and
-the UNPACK's mask bit).
+The macros have the prefix `VU_` and the entry's name in upper case
+(`VU_NOISE_...`): `N <items> SIZE ENTRY ITEM_QW FORMAT DBUF`, the ones maxsdk's
+`MX_VU_KERNEL` reads; over VU memory only `ENTRY`, `DATA_AT` (the first quadword
+after the uniforms) and, when the program places its uniforms, `UNI_QW`. Then
+the quadword of each uniform (`<uniform>`: in data memory, or from where the
+program places them; with its field in a comment if it does not start a
+quadword), of the constant tables (`CONST_AT CONST_QW CONST`), and `SPILL_QW`.
 
 ## Spills
 
@@ -214,51 +119,23 @@ module:
 
 ```
 clang -cc1 -triple spirv-unknown-vulkan1.3-library -x hlsl -emit-llvm -O2 -finclude-default-header x.hlsl
-opt -mtriple=vu -O2 -vu-cpu=vu0|vu1 [-vu-buffer-qw=N] [-vu-spill-qw=N] [-vu-header-prefix=P] [-vu-indexed=N] [-vu-contexts=1|2]
+opt -mtriple=vu -O2 -vu-cpu=vu0|vu1 [-vu-spill-qw=N] [-vu-header-prefix=P]
 llc -mtriple=vu -mcpu=vu0|vu1 -O3 -filetype=obj
 ```
 
 | clang's SPIR-V output | VU entry function |
 |---|---|
-| `"hlsl.shader"="vertex"` / `"compute"` | `"vu-entry"`; with `-vu-indexed=N`, `"vu-indexed"` on a vertex program |
+| `"hlsl.shader"="compute"` | `"vu-entry"` |
 | cbuffer members (address space 12, `!hlsl.cbs`, the layout struct) | uniforms at the layout's offsets, the cbuffers one after the other, each from a quadword |
-| inputs (7), `Location` | inputs; the format from a semantic suffix (`COLOR_V4_8U`) or the type |
-| `SV_VertexID` (built-in 42) | `llvm.vu.item.index` |
-| outputs (8) `GIF_<register>[_<suffix>]` | outputs |
-| outputs (8) `SV_Position` (built-in 0), `COLOR0`, `TEXCOORD0` | standard outputs (below) |
 | the structured buffer (`resource.getpointer`, `getdimensions.x`) | the items; `llvm.vu.item.count`; in register space 1 (vu.hlsli: `VU_MEMORY`, `VU_MEMORY_VIEW`) the items with `!vu.memory`, register k the view k |
 | `SV_DispatchThreadID` (`spv.thread.id` 0) | `llvm.vu.item.index` |
 | a static (10) that is written | a private global with `!vu.carry` |
-| calls to a declared `vu::__<name>` (vu.hlsli: `__clip`, `__fcand`, `__fcor`, `__fcget`; in a compute program `__xtop`, `__xitop`, `__xgkick`, `__yield`, `__uniforms_at`), after inlining into the entry | `llvm.vu.<name>` |
-| `vu::__viewport(p, scale, move)` | `p * scale + p.wwww * move`, applied to the uniform vectors as for the standard outputs |
+| calls to a declared `vu::__<name>` (vu.hlsli: `__clip`, `__fcand`, `__fcor`, `__fcget`, `__xtop`, `__xitop`, `__xgkick`, `__yield`, `__uniforms_at`), after inlining into the entry | `llvm.vu.<name>` |
+| `vu::__viewport(p, scale, move)` | `p * scale + p.wwww * move`, for a `p` that is a sum of uniform vectors times scalars, as `mul(m, v)` is, applied to the uniform vectors: once, not per vertex |
 | `vu::__any_w(v)`, `vu::__small(v)` | `v` with a poison w; `v`, with its conversions to float signed |
-| a vertex shader beside a compute program | a function that the program calls; its own entry, inputs and outputs go away |
+| `"hlsl.shader"="vertex"` | a function that a compute program calls; its own entry, inputs (7) and outputs (8) go away. A module with only a vertex shader is an error |
 | `llvm.spv.*` math, `llvm.matrix.multiply`, `llvm.matrix.transpose` | generic IR |
 | convergence tokens | removed |
-
-**Standard outputs.** A vertex shader with `SV_Position` (a position in clip
-space) gets what a GPU does after it, and its outputs become `st` (with
-`TEXCOORD0`), `rgbaq` (with `COLOR0` or `TEXCOORD0`) and `xyz2`, in this order:
-the division by w; the viewport, `p * viewport_scale + p.wwww * viewport_move`
-before the division, two uniforms (4 floats each) after those of the cbuffers,
-in GS pixels and 1/16 of a Z value, with w 1 and 0; the colour times 128
-(a texture is multiplied by it) or 255 (no texture), alpha times 128, clamped to
-0..255 and truncated; and the GIF's formats. For a position that is a sum of
-uniform vectors times scalars, as `mul(m, v)` is, the viewport goes to the
-uniform vectors, once per draw. Nothing is clipped. Any other output is an error.
-
-**The variant that clips.** When the module has vu.hlsli's clipper
-(`vu::__clip_batch`, with `VU_CLIP` defined), a program with standard outputs that
-is not indexed gets a second entry, `<name>_clip`, with the same uniforms and
-layout. The adapter clones the entry and adds to the clone: CLIPw of the
-position against the guard band and the depth range, ADC for a triangle with a
-vertex outside, the position before the division (output kind `clip`, stored in
-place of the vertex's first input), and a carried flag (`!vu.clip.any`). Both
-have `"vu-clip-room"="<quadwords>"`, the clone also `"vu-clipper"="<function>"`,
-which `VUEntryLowering` calls after the batch's XGKICK when the flag is set. The
-code starts with a jump to each entry: `ENTRY` 0, `CLIP_ENTRY` 2. In a context,
-quadword `CLIP_TAG` after the uniforms is the GIF tag of one triangle; the
-clipper's memory and an empty tag (`EMPTY_AT`) are under the constant tables.
 
 After the entry lowering, `VUNarrowInt` does scalar integer operations wider
 than 16 bits in 16 bits (the VI registers), and `VULowerMemory` makes the
