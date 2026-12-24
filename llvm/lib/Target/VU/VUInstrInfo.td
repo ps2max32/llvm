@@ -704,6 +704,13 @@ def FCGET : VULowerOp<0x1c, (outs VI:$it), (ins), "fcget\t$it"> {
 
 //--- Branches ---------------------------------------------------------------//
 
+// The function of a call, encoded as a branch target.
+def calltarget : Operand<i16> {
+  let EncoderMethod = "getBranchTargetOpValue";
+  let PrintMethod = "printBranchTarget";
+  let OperandType = "OPERAND_PCREL";
+}
+
 let isBranch = 1, isTerminator = 1 in {
 class CondBranch2<bits<7> op, string mn>
     : VULowerOp<op, (outs), (ins VI:$it, VI:$is, brtarget:$imm),
@@ -768,6 +775,34 @@ def JALR : VULowerOp<0x25, (outs VI:$it), (ins VI:$is), "jalr\t$it, $is"> {
   let Inst{15-11} = is;
   let Inst{10-0} = 0;
 }
+
+// A call of a function of the program, and the return from it, as code
+// generation makes them: the arguments and results are implicit operands.
+def VUcall : SDNode<"VUISD::CALL", SDTypeProfile<0, -1, [SDTCisVT<0, i16>]>,
+                    [SDNPHasChain, SDNPOptInGlue, SDNPOutGlue, SDNPVariadic]>;
+def VUretjr : SDNode<"VUISD::RET_JR", SDTypeProfile<0, 1, [SDTCisVT<0, i16>]>,
+                     [SDNPHasChain, SDNPOptInGlue, SDNPVariadic]>;
+
+let isCall = 1, isCodeGenOnly = 1, Defs = [VI15] in
+def CALL : VULowerOp<0x21, (outs), (ins calltarget:$imm, variable_ops),
+                     "bal\tvi15, $imm"> {
+  bits<11> imm;
+  let Inst{24-21} = 0;
+  let Inst{20-16} = 15;
+  let Inst{15-11} = 0;
+  let Inst{10-0} = imm;
+}
+def : Pat<(VUcall tglobaladdr:$dst), (CALL tglobaladdr:$dst)>;
+
+let isReturn = 1, isBranch = 1, isIndirectBranch = 1, isTerminator = 1,
+    isBarrier = 1, isCodeGenOnly = 1 in
+def RET_JR : VULowerOp<0x24, (outs), (ins VI:$is, variable_ops), "jr\t$is"> {
+  bits<5> is;
+  let Inst{24-16} = 0;
+  let Inst{15-11} = is;
+  let Inst{10-0} = 0;
+}
+def : Pat<(VUretjr VI:$is), (RET_JR VI:$is)>;
 
 //--- VU1 only: EFU, external units ------------------------------------------//
 

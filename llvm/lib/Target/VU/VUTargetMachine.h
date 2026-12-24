@@ -28,6 +28,9 @@ public:
   ~VUTargetMachine() override;
 
   const VUSubtarget *getSubtargetImpl(const Function &F) const override;
+  /// A function is compiled before its callers, which keep their values in the
+  /// registers that it does not use.
+  bool useIPRA() const override { return true; }
   TargetPassConfig *createPassConfig(PassManagerBase &PM) override;
   void registerPassBuilderCallbacks(PassBuilder &PB) override;
   TargetTransformInfo getTargetTransformInfo(const Function &F) const override;

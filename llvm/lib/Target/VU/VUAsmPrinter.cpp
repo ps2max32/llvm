@@ -55,7 +55,11 @@ private:
 void VUAsmPrinter::lowerInstruction(const MachineInstr &MI,
                                     MCInst &Inst) const {
   Inst.setOpcode(MI.getOpcode());
-  for (const MachineOperand &MO : MI.operands()) {
+  // The registers of a call or return after its own operands are not encoded.
+  for (const MachineOperand &MO :
+       drop_end(MI.operands(), MI.getNumOperands() -
+                                   std::min<unsigned>(MI.getNumOperands(),
+                                                      MI.getDesc().getNumOperands()))) {
     switch (MO.getType()) {
     case MachineOperand::MO_Register:
       if (MO.isImplicit())
@@ -68,6 +72,10 @@ void VUAsmPrinter::lowerInstruction(const MachineInstr &MI,
     case MachineOperand::MO_MachineBasicBlock:
       Inst.addOperand(MCOperand::createExpr(
           MCSymbolRefExpr::create(MO.getMBB()->getSymbol(), OutContext)));
+      break;
+    case MachineOperand::MO_GlobalAddress:
+      Inst.addOperand(MCOperand::createExpr(
+          MCSymbolRefExpr::create(getSymbol(MO.getGlobal()), OutContext)));
       break;
     case MachineOperand::MO_RegisterMask:
       break;

@@ -26,9 +26,23 @@ VURegisterInfo::VURegisterInfo() : VUGenRegisterInfo(VU::VI15) {}
 
 const MCPhysReg *
 VURegisterInfo::getCalleeSavedRegs(const MachineFunction *MF) const {
-  // Micro programs are not called, so nothing is preserved.
+  // Micro programs are not called, and the callers of a function know which
+  // registers it uses (VUTargetMachine::useIPRA): nothing is preserved.
   static const MCPhysReg None[] = {0};
   return None;
+}
+
+const uint32_t *
+VURegisterInfo::getCallPreservedMask(const MachineFunction &MF,
+                                     CallingConv::ID CC) const {
+  // VF0 and VI0 cannot be written.
+  static const std::array<uint32_t, (VU::NUM_TARGET_REGS + 31) / 32> Mask = [] {
+    std::array<uint32_t, (VU::NUM_TARGET_REGS + 31) / 32> M = {};
+    for (unsigned R : {VU::VF0, VU::VI0})
+      M[R / 32] |= 1u << R % 32;
+    return M;
+  }();
+  return Mask.data();
 }
 
 BitVector VURegisterInfo::getReservedRegs(const MachineFunction &MF) const {
@@ -45,7 +59,8 @@ BitVector VURegisterInfo::getReservedRegs(const MachineFunction &MF) const {
 
 // There is no stack: the spill slots are the quadwords at the top of data
 // memory (1023 down on VU1, 255 down on VU0), addressed from VI0. The frame
-// offsets are negative, in bytes.
+// offsets are negative, in bytes. The slots of a function are under those of
+// the functions that it calls (VUFrameLowering).
 bool VURegisterInfo::eliminateFrameIndex(MachineBasicBlock::iterator MI,
                                          int SPAdj, unsigned FIOperandNum,
                                          RegScavenger *RS) const {
@@ -53,7 +68,8 @@ bool VURegisterInfo::eliminateFrameIndex(MachineBasicBlock::iterator MI,
   int FI = MI->getOperand(FIOperandNum).getIndex();
   int64_t Offset = MF.getFrameInfo().getObjectOffset(FI);
   int64_t Top = MF.getSubtarget<VUSubtarget>().hasVU1() ? 1024 : 256;
-  MI->getOperand(FIOperandNum).ChangeToImmediate(Top + Offset / 16);
+  MI->getOperand(FIOperandNum).ChangeToImmediate(
+      Top - VUFrameLowering::getCalleeFrameQW(MF) + Offset / 16);
   return false;
 }
 

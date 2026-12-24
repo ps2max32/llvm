@@ -12,6 +12,7 @@
 //===----------------------------------------------------------------------===//
 
 #include "VUISelLowering.h"
+#include "VU.h"
 #include "MCTargetDesc/VUMCTargetDesc.h"
 #include "VUSelectionDAGInfo.h"
 #include "VUSubtarget.h"
@@ -2507,17 +2508,54 @@ SDValue VUTargetLowering::PerformDAGCombine(SDNode *N,
   return SDValue();
 }
 
+/// The registers of arguments and results: integers in VI2 up, floats and
+/// vectors in VF1 up. Returns false when there are too many.
+template <class ArgT>
+static bool assignRegs(ArrayRef<ArgT> Args, SmallVectorImpl<MCPhysReg> &Regs) {
+  // Consecutive in VURegisterInfo.td; the last VI is the link register.
+  unsigned Int = VU::VI2, Vec = VU::VF1;
+  for (const ArgT &A : Args) {
+    bool IsInt = A.VT == MVT::i16;
+    if (IsInt ? Int == VU::VI15 : Vec > VU::VF31)
+      return false;
+    Regs.push_back(IsInt ? Int++ : Vec++);
+  }
+  return true;
+}
+
+static void diagnose(SelectionDAG &DAG, const SDLoc &DL, const Twine &Msg) {
+  DAG.getContext()->diagnose(DiagnosticInfoUnsupported(
+      DAG.getMachineFunction().getFunction(), Msg, DL.getDebugLoc()));
+}
+
 SDValue VUTargetLowering::LowerFormalArguments(
     SDValue Chain, CallingConv::ID CallConv, bool IsVarArg,
     const SmallVectorImpl<ISD::InputArg> &Ins, const SDLoc &DL,
     SelectionDAG &DAG, SmallVectorImpl<SDValue> &InVals) const {
-  if (!Ins.empty())
-    DAG.getContext()->diagnose(DiagnosticInfoUnsupported(
-        DAG.getMachineFunction().getFunction(),
-        "VU: micro programs take no arguments", DL.getDebugLoc()));
-  for (const ISD::InputArg &In : Ins)
-    InVals.push_back(DAG.getUNDEF(In.VT));
+  MachineFunction &MF = DAG.getMachineFunction();
+  SmallVector<MCPhysReg, 16> Regs;
+  bool Callee = VU::isCallee(MF.getFunction());
+  if ((!Callee && !Ins.empty()) || !assignRegs(ArrayRef(Ins), Regs)) {
+    diagnose(DAG, DL,
+             Callee ? "VU: too many arguments for the registers"
+                    : "VU: micro programs take no arguments");
+    for (const ISD::InputArg &In : Ins)
+      InVals.push_back(DAG.getUNDEF(In.VT));
+    return Chain;
+  }
+  for (auto [In, Reg] : zip_equal(Ins, Regs)) {
+    Register VReg = MF.addLiveIn(Reg, getRegClassFor(In.VT));
+    InVals.push_back(DAG.getCopyFromReg(Chain, DL, VReg, In.VT));
+  }
   return Chain;
+}
+
+bool VUTargetLowering::CanLowerReturn(
+    CallingConv::ID CallConv, MachineFunction &MF, bool IsVarArg,
+    const SmallVectorImpl<ISD::OutputArg> &Outs, LLVMContext &Context,
+    const Type *RetTy) const {
+  SmallVector<MCPhysReg, 16> Regs;
+  return assignRegs(ArrayRef(Outs), Regs);
 }
 
 SDValue
@@ -2526,22 +2564,79 @@ VUTargetLowering::LowerReturn(SDValue Chain, CallingConv::ID CallConv,
                               const SmallVectorImpl<ISD::OutputArg> &Outs,
                               const SmallVectorImpl<SDValue> &OutVals,
                               const SDLoc &DL, SelectionDAG &DAG) const {
-  if (!Outs.empty())
-    DAG.getContext()->diagnose(DiagnosticInfoUnsupported(
-        DAG.getMachineFunction().getFunction(),
-        "VU: micro programs do not return a value", DL.getDebugLoc()));
-  return DAG.getNode(VUISD::RET, DL, MVT::Other, Chain);
+  MachineFunction &MF = DAG.getMachineFunction();
+  if (!VU::isCallee(MF.getFunction())) {
+    if (!Outs.empty())
+      diagnose(DAG, DL, "VU: micro programs do not return a value");
+    return DAG.getNode(VUISD::RET, DL, MVT::Other, Chain);
+  }
+  // The return address is a value like the others: it stays in VI15, moves to
+  // a free register or is spilled around the function's own calls.
+  Register Link = MF.addLiveIn(VU::VI15, &VU::VIRegClass);
+  SDValue Address =
+      DAG.getCopyFromReg(DAG.getEntryNode(), DL, Link, MVT::i16);
+  SmallVector<MCPhysReg, 16> Regs;
+  assignRegs(ArrayRef(Outs), Regs);
+  SmallVector<SDValue, 16> Ops{Chain, Address};
+  SDValue Glue;
+  for (auto [Val, Reg] : zip_equal(OutVals, Regs)) {
+    Chain = DAG.getCopyToReg(Chain, DL, Reg, Val, Glue);
+    Glue = Chain.getValue(1);
+    Ops.push_back(DAG.getRegister(Reg, Val.getValueType()));
+  }
+  Ops[0] = Chain;
+  if (Glue)
+    Ops.push_back(Glue);
+  return DAG.getNode(VUISD::RET_JR, DL, MVT::Other, Ops);
 }
 
 SDValue VUTargetLowering::LowerCall(CallLoweringInfo &CLI,
                                     SmallVectorImpl<SDValue> &InVals) const {
   SelectionDAG &DAG = CLI.DAG;
-  DAG.getContext()->diagnose(DiagnosticInfoUnsupported(
-      DAG.getMachineFunction().getFunction(),
-      "VU: function calls are not supported", CLI.DL.getDebugLoc()));
-  for (const ISD::InputArg &In : CLI.Ins)
-    InVals.push_back(DAG.getUNDEF(In.VT));
-  return CLI.Chain;
+  const SDLoc &DL = CLI.DL;
+  SDValue Chain = CLI.Chain;
+  CLI.IsTailCall = false;
+  auto Fail = [&](const Twine &Msg) {
+    diagnose(DAG, DL, Msg);
+    for (const ISD::InputArg &In : CLI.Ins)
+      InVals.push_back(DAG.getUNDEF(In.VT));
+    return Chain;
+  };
+  auto *G = dyn_cast<GlobalAddressSDNode>(CLI.Callee);
+  auto *F = G ? dyn_cast<Function>(G->getGlobal()) : nullptr;
+  if (!F || F->isDeclaration() || !VU::isCallee(*F))
+    return Fail("VU: only the functions of the program can be called");
+  SmallVector<MCPhysReg, 16> ArgRegs, ResultRegs;
+  if (!assignRegs(ArrayRef(CLI.Outs), ArgRegs))
+    return Fail("VU: too many arguments for the registers");
+  assignRegs(ArrayRef(CLI.Ins), ResultRegs);
+
+  SDValue Glue;
+  SmallVector<SDValue, 16> Ops{
+      Chain, DAG.getTargetGlobalAddress(F, DL, MVT::i16)};
+  for (auto [Val, Reg] : zip_equal(CLI.OutVals, ArgRegs)) {
+    Chain = DAG.getCopyToReg(Chain, DL, Reg, Val, Glue);
+    Glue = Chain.getValue(1);
+    Ops.push_back(DAG.getRegister(Reg, Val.getValueType()));
+  }
+  Ops[0] = Chain;
+  // Nothing is preserved, until the registers that the callee really uses are
+  // known: it is compiled first (VUTargetMachine::useIPRA).
+  Ops.push_back(DAG.getRegisterMask(
+      Subtarget.getRegisterInfo()->getCallPreservedMask(
+          DAG.getMachineFunction(), CLI.CallConv)));
+  if (Glue)
+    Ops.push_back(Glue);
+  Chain = DAG.getNode(VUISD::CALL, DL, DAG.getVTList(MVT::Other, MVT::Glue),
+                      Ops);
+  Glue = Chain.getValue(1);
+  for (auto [In, Reg] : zip_equal(CLI.Ins, ResultRegs)) {
+    SDValue V = DAG.getCopyFromReg(Chain, DL, Reg, In.VT, Glue);
+    Chain = V.getValue(1);
+    Glue = V.getValue(2);
+    InVals.push_back(V);
+  }
+  return Chain;
 }
 
 MachineBasicBlock *

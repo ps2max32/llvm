@@ -830,7 +830,8 @@ VUInstrInfo::analyzeLoopForPipelining(MachineBasicBlock *LoopBB) const {
   // and a yield ends a batch.
   unsigned Clips = 0, Tests = 0;
   for (const MachineInstr &MI : *LoopBB) {
-    if (MI.getOpcode() == VU::XGKICK || MI.getOpcode() == VU::YIELD)
+    if (MI.isCall() || MI.getOpcode() == VU::XGKICK ||
+        MI.getOpcode() == VU::YIELD)
       return nullptr;
     if (MI.modifiesRegister(VU::CF, /*TRI=*/nullptr))
       ++Clips;

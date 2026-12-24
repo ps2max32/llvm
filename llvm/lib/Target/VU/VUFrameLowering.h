@@ -14,6 +14,8 @@
 namespace llvm {
 
 /// Micro programs have no stack: VU data memory is laid out by the program.
+/// Functions do not call themselves, so the spill slots of each have a fixed
+/// place, under those of the functions that it calls.
 class VUFrameLowering : public TargetFrameLowering {
 public:
   VUFrameLowering()
@@ -21,6 +23,10 @@ public:
 
   void emitPrologue(MachineFunction &MF, MachineBasicBlock &MBB) const override;
   void emitEpilogue(MachineFunction &MF, MachineBasicBlock &MBB) const override;
+
+  /// The quadwords of spill slots that the calls in \p MF need: the most that
+  /// one of the functions, compiled before it, takes with its own calls.
+  static unsigned getCalleeFrameQW(const MachineFunction &MF);
 
 protected:
   bool hasFPImpl(const MachineFunction &MF) const override { return false; }

@@ -183,6 +183,10 @@ static void waitOnEdge(MachineBasicBlock &Pred, MachineBasicBlock &MBB,
 /// The latency of the flags \p Reg (CF or SF) written by \p MI in words, or 0.
 /// 0 for MAC and status flags that nothing tests.
 static unsigned getFlagLatency(const MachineInstr &MI, MCRegister Reg) {
+  // The last CLIP of a function can be in the last word before the caller goes
+  // on: 3 more words after the call and its delay slot.
+  if (MI.isCall())
+    return Reg == VU::CF ? 5 : 0;
   int Idx = MI.findRegisterDefOperandIdx(Reg, /*TRI=*/nullptr);
   return Idx < 0 || VUInstrInfo::isUntestedFlags(MI.getOperand(Idx))
              ? 0
@@ -216,6 +220,9 @@ static unsigned stepWordFlags(const Word &W, MCRegister Reg, unsigned &Need) {
 static bool fixFlagTests(MachineFunction &MF, MCRegister Reg,
                          const TargetInstrInfo &TII) {
   DenseMap<const MachineBasicBlock *, unsigned> NeedIn;
+  // The caller of a function can have a CLIP in the delay slot of the call.
+  if (Reg == VU::CF && VU::isCallee(MF.getFunction()))
+    NeedIn[&MF.front()] = 3;
   for (bool Iterate = true; Iterate;) {
     Iterate = false;
     for (MachineBasicBlock &MBB : MF) {

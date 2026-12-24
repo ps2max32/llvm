@@ -9,6 +9,7 @@
 #ifndef LLVM_LIB_TARGET_VU_VU_H
 #define LLVM_LIB_TARGET_VU_VU_H
 
+#include "llvm/IR/Function.h"
 #include "llvm/IR/PassManager.h"
 #include "llvm/Support/CodeGen.h"
 
@@ -60,6 +61,18 @@ void initializeVUEntryLoweringLegacyPass(PassRegistry &);
 void initializeVUHLSLAdapterLegacyPass(PassRegistry &);
 void initializeVUNarrowIntPass(PassRegistry &);
 void initializeVUSinkFieldsPass(PassRegistry &);
+
+namespace VU {
+/// Set by VUEntryLowering on the functions of a program that stay functions,
+/// called with BAL; the others are the programs.
+inline constexpr char CalleeAttr[] = "vu-callee";
+/// The data layout that the structs behind the pointers of a noinline function
+/// have, when it is not the module's.
+inline constexpr char StructLayoutAttr[] = "vu-struct-layout";
+inline bool isCallee(const Function &F) {
+  return F.hasFnAttribute(CalleeAttr);
+}
+} // namespace VU
 
 /// Address spaces of the globals of an entry function (VUEntryLowering).
 /// Pointers of all of them are byte addresses of VU data memory.

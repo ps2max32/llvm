@@ -88,6 +88,13 @@ public:
   std::unique_ptr<PipelinerLoopInfo>
   analyzeLoopForPipelining(MachineBasicBlock *LoopBB) const override;
 
+  /// A call ends a region: what is before it is done when the callee runs.
+  bool isSchedulingBoundary(const MachineInstr &MI,
+                            const MachineBasicBlock *MBB,
+                            const MachineFunction &MF) const override {
+    return MI.isCall() || TargetInstrInfo::isSchedulingBoundary(MI, MBB, MF);
+  }
+
   // Branch analysis. Cond holds the branch opcode and its register operands.
   bool analyzeBranch(MachineBasicBlock &MBB, MachineBasicBlock *&TBB,
                      MachineBasicBlock *&FBB,

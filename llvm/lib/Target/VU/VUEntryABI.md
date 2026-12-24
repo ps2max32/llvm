@@ -24,7 +24,8 @@ attributes #0 = { "vu-entry"="compute" }
   whole program. The program around a vertex shader, with its double buffer,
   contexts and GIF packets, is one over VU memory: maxsdk's `tools/vushell.py`
   writes it in HLSL (maxsdk's docs/hlsl.md has its layout).
-* Calls are inlined. The function takes no arguments and returns `void`.
+* Calls are inlined, except of `noinline` functions (see Functions). The
+  entry function takes no arguments and returns `void`.
 
 Other attributes:
 
@@ -33,6 +34,34 @@ Other attributes:
 | `"target-cpu"` | `vu0` or `vu1` | `vu1` |
 | `"vu-spill-qw"` | quadwords at the top of data memory for spilled registers | 0 |
 | `"vu-header-prefix"` | prefix of the header's macro names | `VU_` |
+
+## Functions
+
+A function with `noinline` (HLSL: `__attribute__((noinline))`; clang marks the
+others `alwaysinline`) stays one, called with BAL and left with JR. All programs
+of the module share it. The call costs its two words, the return's two, and what
+the function's own registers and the optimizer's view across it cost: use it
+for code that is large, or that several programs need.
+
+* Arguments and results are in registers: integers from VI2 up, floats and
+  vectors from VF1 up, a matrix as its vectors. A struct, `inout` or `out`
+  parameter (a pointer in clang's code) becomes values in and results out. More
+  than the registers hold is an error.
+* The return address is in VI15. A function that calls another keeps it in a
+  free register, or spills it.
+* A function is compiled before its callers, which keep their values in the
+  registers that it and what it calls do not use. What does not fit is spilled:
+  the caller's spills are under those of the function, so `vu-spill-qw` is for
+  the deepest chain of calls.
+* There is no stack: a function that calls itself, also through another, is an
+  error.
+* It may use VU memory, the constant tables and uniforms that are at a fixed
+  place. Statics, the items of a batch and the uniforms that a program places
+  itself (`llvm.vu.uniforms.at`) are an error: pass their values as arguments.
+* The clipping flags are the same before and after a call; a test after it is
+  4 cycles from a CLIP in the function.
+* With a function in it, a module with one program starts with a jump too;
+  `ENTRY` stays 0.
 
 ## Pointers and memory
 

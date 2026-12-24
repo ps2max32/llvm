@@ -933,17 +933,23 @@ void Adapter::lowerVUFunctions() {
       }))
     return;
   // vu.hlsli's functions around them are inlined into the entry first, where
-  // their operands are known (a constant mask). The copies in vu.hlsli's own
-  // functions are left; those are not used, and go away.
+  // their operands are known (a constant mask), and into the noinline functions
+  // that it calls, which stay functions (VUEntryLowering). The copies in
+  // vu.hlsli's own functions are left; those are not used, and go away.
+  SmallVector<Function *, 4> Programs(ArrayRef<Function *>{Entries});
   for (bool Changed = true; Changed;) {
     Changed = false;
     SmallVector<CallBase *, 8> Calls;
-    for (Function *F : Entries)
-      for (Instruction &I : instructions(F))
+    for (unsigned K = 0; K != Programs.size(); ++K)
+      for (Instruction &I : instructions(Programs[K]))
         if (auto *CB = dyn_cast<CallBase>(&I))
           if (Function *Callee = CB->getCalledFunction();
-              Callee && !Callee->isDeclaration())
-            Calls.push_back(CB);
+              Callee && !Callee->isDeclaration()) {
+            if (!Callee->hasFnAttribute(Attribute::NoInline))
+              Calls.push_back(CB);
+            else if (!is_contained(Programs, Callee))
+              Programs.push_back(Callee);
+          }
     for (CallBase *CB : Calls) {
       InlineFunctionInfo IFI;
       Changed |= InlineFunction(*CB, IFI).isSuccess();
@@ -956,7 +962,7 @@ void Adapter::lowerVUFunctions() {
     for (User *U : make_early_inc_range(F.users())) {
       auto *CI = dyn_cast<CallInst>(U);
       if (!CI || CI->getCalledFunction() != &F ||
-          !is_contained(Entries, CI->getFunction()))
+          !is_contained(Programs, CI->getFunction()))
         continue;
       IRBuilder<> B(CI);
       Type *F4 = FixedVectorType::get(B.getFloatTy(), 4);
@@ -1125,9 +1131,12 @@ bool Adapter::run() {
   for (Function &F : M) {
     if (F.isDeclaration())
       continue;
-    // The other functions are inlined into the entry (VUEntryLowering).
-    if (!is_contained(Entries, &F))
+    // The other functions are inlined into the entry, or called by it
+    // (VUEntryLowering).
+    if (!is_contained(Entries, &F)) {
       F.setLinkage(GlobalValue::InternalLinkage);
+      F.addFnAttr(VU::StructLayoutAttr, SrcDL.getStringRepresentation());
+    }
     F.removeFnAttr("target-cpu");
     F.removeFnAttr("target-features");
     if (!CPU.empty())

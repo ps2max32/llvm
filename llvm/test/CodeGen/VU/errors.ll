@@ -17,7 +17,7 @@
 ; RET:  error: {{.*}} VU: micro programs do not return a value
 ; LOAD: error: {{.*}} VU: unsupported load type
 ; LOAD: error: {{.*}} VU: memory access that is not by quadwords
-; CALL: error: {{.*}} VU: function calls are not supported
+; CALL: error: {{.*}} VU: only the functions of the program can be called
 ; VU1:  error: {{.*}} VU: XGKICK and XTOP require VU1
 ; MUL:  error: {{.*}} VU: integer multiply by a variable
 ; SHIFT: error: {{.*}} VU: shift by a variable

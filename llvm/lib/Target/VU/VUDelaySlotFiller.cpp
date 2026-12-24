@@ -17,6 +17,9 @@
 // A conditional branch must not use a VI register written by the word right
 // before it, so a NOP is inserted in that case as well.
 //
+// The word before a call goes behind it, into its delay slot, when the two do
+// not depend on each other.
+//
 // In a single block loop, any lower instruction that may run after the branch
 // can fill the delay slot, which can also remove its word or a stall. The
 // layout with the fewest cycles per iteration is used.
@@ -91,6 +94,13 @@ static bool isHazardBefore(MachineInstr &Prev, const MachineInstr &Branch,
   });
 }
 
+/// Returns true if \p Branch reads a VI register that the word before it must
+/// not write: a conditional branch, and a return, for which the manual does
+/// not say.
+static bool hasConditionHazard(const MachineInstr &Branch) {
+  return Branch.isConditionalBranch() || Branch.isReturn();
+}
+
 /// Returns the word before \p I in its block, skipping meta instructions.
 static MachineInstr *getPrevWord(MachineBasicBlock::iterator I) {
   MachineBasicBlock &MBB = *I->getParent();
@@ -110,6 +120,46 @@ static bool canDelay(const MachineInstr &MI) {
          MI.getOpcode() != VU::WAITQ && MI.getOpcode() != VU::WAITP &&
          !MI.modifiesRegister(VU::Q, /*TRI=*/nullptr) &&
          !MI.modifiesRegister(VU::P, /*TRI=*/nullptr);
+}
+
+/// Returns true if \p Word is the delay slot of a call: the word that runs
+/// before the next one is the last of the callee, which is not known.
+static bool isCallSlot(MachineInstr &Word) {
+  MachineInstr *Prev = getPrevWord(Word);
+  MachineInstr *Branch = Prev ? getBranch(*Prev) : nullptr;
+  return Branch && Branch->isCall();
+}
+
+/// Returns true if the word \p Prev can run after the call in \p CallWord, in
+/// its delay slot.
+static bool canFillCallSlot(MachineInstr &Prev, MachineInstr &CallWord,
+                            const TargetRegisterInfo &TRI) {
+  if (Prev.isInlineAsm() || (!Prev.isBundle() && Prev.isPseudo()) ||
+      isCallSlot(Prev))
+    return false;
+  for (MachineInstr *MI : VU::getWordInstrs(Prev)) {
+    // A read of Q or of the flags may need a wait before it, which cannot
+    // come between a call and its delay slot. BAL writes VI15.
+    if (!canDelay(*MI))
+      return false;
+    for (MCRegister R : {VU::Q, VU::P, VU::CF, VU::VI15})
+      if (MI->readsRegister(R, &TRI) || MI->modifiesRegister(R, &TRI))
+        return false;
+    if (VUInstrInfo::isFlagCheck(MI->getOpcode()))
+      return false;
+    for (MachineInstr *X : VU::getWordInstrs(CallWord)) {
+      if (X->isCall())
+        continue;
+      if (X->mayLoadOrStore() || X->hasUnmodeledSideEffects())
+        return false;
+      for (const MachineOperand &MO : MI->operands())
+        if (MO.isReg() && MO.getReg() &&
+            (X->modifiesRegister(MO.getReg(), &TRI) ||
+             (MO.isDef() && X->readsRegister(MO.getReg(), &TRI))))
+          return false;
+    }
+  }
+  return true;
 }
 
 /// Returns the number of cycles that readers in the successors of the block
@@ -153,14 +203,16 @@ static MachineInstr *fillDelaySlot(MachineInstr &BranchWord,
                                    const TargetRegisterInfo &TRI) {
   MachineBasicBlock &MBB = *BranchWord.getParent();
   MachineInstr *PrevWord = getPrevWord(BranchWord);
-  if (!PrevWord || PrevWord->isTerminator() || PrevWord->isInlineAsm() ||
+  if (!PrevWord || isCallSlot(*PrevWord) || PrevWord->isTerminator() ||
+      PrevWord->isInlineAsm() ||
       (!PrevWord->isBundle() && PrevWord->isPseudo()))
     return nullptr;
   // The branch must not read a VI register written by the word before its
   // new word, which is unknown at the start of the block.
-  if (Branch.isConditionalBranch()) {
+  if (hasConditionHazard(Branch)) {
     MachineInstr *PrevPrev = getPrevWord(*PrevWord);
-    if (!PrevPrev || isHazardBefore(*PrevPrev, Branch, TRI))
+    if (!PrevPrev || isCallSlot(*PrevPrev) ||
+        isHazardBefore(*PrevPrev, Branch, TRI))
       return nullptr;
   }
 
@@ -399,6 +451,13 @@ bool VUDelaySlotFiller::runOnMachineFunction(MachineFunction &MF) {
   const TargetInstrInfo &TII = *MF.getSubtarget().getInstrInfo();
   const TargetRegisterInfo &TRI = *MF.getSubtarget().getRegisterInfo();
   bool Changed = false;
+  VU::dropCallOperands(MF);
+  // What goes into the delay slot of a branch can read its registers.
+  for (MachineBasicBlock &MBB : MF)
+    for (MachineInstr &MI : MBB.instrs())
+      if (MI.isBranch())
+        for (MachineOperand &MO : MI.all_uses())
+          MO.setIsKill(false);
 
   // Iterate over words: bundles and the instructions outside of them.
   for (MachineBasicBlock &MBB : MF) {
@@ -419,13 +478,36 @@ bool VUDelaySlotFiller::runOnMachineFunction(MachineFunction &MF) {
         }
       }
 
-      if (Branch->isConditionalBranch()) {
+      if (Branch->isCall()) {
+        MachineInstr *Prev = getPrevWord(I);
+        if (Prev && canFillCallSlot(*Prev, *I, TRI)) {
+          MachineBasicBlock::iterator P(Prev);
+          MBB.splice(std::next(I), &MBB, P);
+          // The slot runs before the callee, which has not overwritten its
+          // registers yet, while it is behind the call here.
+          for (unsigned K = Branch->getNumOperands(); K--;)
+            if (Branch->getOperand(K).isRegMask())
+              Branch->removeOperand(K);
+          // What it reads can be a result of the call as well.
+          for (auto MI = P.getInstrIterator(), E = std::next(P).getInstrIterator();
+               MI != E; ++MI)
+            for (MachineOperand &MO : MI->all_uses())
+              MO.setIsKill(false);
+        } else {
+          BuildMI(MBB, std::next(I), Branch->getDebugLoc(), TII.get(VU::NOP));
+        }
+        ++I;
+        Changed = true;
+        continue;
+      }
+
+      if (hasConditionHazard(*Branch)) {
         // Find the previous word in this block. At the start of a block it
         // is unknown, so be conservative.
         auto Prev = I;
         while (Prev != MBB.begin() && std::prev(Prev)->isMetaInstruction())
           --Prev;
-        if (Prev == MBB.begin() ||
+        if (Prev == MBB.begin() || isCallSlot(*std::prev(Prev)) ||
             isHazardBefore(*std::prev(Prev), *Branch, TRI)) {
           BuildMI(MBB, I, Branch->getDebugLoc(), TII.get(VU::NOP));
           Changed = true;

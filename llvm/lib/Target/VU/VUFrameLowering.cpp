@@ -7,12 +7,30 @@
 //===----------------------------------------------------------------------===//
 
 #include "VUFrameLowering.h"
+#include "VU.h"
+#include "llvm/ADT/StringExtras.h"
 #include "llvm/CodeGen/MachineFrameInfo.h"
 #include "llvm/CodeGen/MachineFunction.h"
 #include "llvm/IR/DiagnosticInfo.h"
 #include "llvm/IR/Function.h"
 
 using namespace llvm;
+
+// The slots of a compiled function and its calls, on the function.
+static constexpr char FrameAttr[] = "vu-frame-qw";
+
+unsigned VUFrameLowering::getCalleeFrameQW(const MachineFunction &MF) {
+  unsigned QW = 0;
+  for (const MachineBasicBlock &MBB : MF)
+    for (const MachineInstr &MI : MBB)
+      if (MI.isCall())
+        for (const MachineOperand &MO : MI.operands())
+          if (MO.isGlobal())
+            if (auto *F = dyn_cast<Function>(MO.getGlobal()))
+              QW = std::max<unsigned>(
+                  QW, F->getFnAttributeAsParsedInteger(FrameAttr, 0));
+  return QW;
+}
 
 // Only spill slots are supported: they are at the top of VU data memory (see
 // VURegisterInfo::eliminateFrameIndex), in the space that the program's layout
@@ -28,9 +46,12 @@ void VUFrameLowering::emitPrologue(MachineFunction &MF,
           DiagnosticInfoUnsupported(F, "VU: stack objects are not supported"));
       return;
     }
-  uint64_t SpillQW = MFI.getStackSize() / 16;
+  uint64_t OwnQW = MFI.getStackSize() / 16;
+  uint64_t SpillQW = OwnQW + getCalleeFrameQW(MF);
+  if (SpillQW && VU::isCallee(F))
+    MF.getFunction().addFnAttr(FrameAttr, utostr(SpillQW));
   uint64_t Limit = F.getFnAttributeAsParsedInteger("vu-spill-qw", 0);
-  if (SpillQW > Limit)
+  if (OwnQW && SpillQW > Limit)
     F.getContext().diagnose(DiagnosticInfoUnsupported(
         F, "VU: the spills need " + Twine(SpillQW) +
                " quadwords at the top of data memory, more than the " +

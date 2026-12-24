@@ -28,6 +28,15 @@ SmallVector<MachineInstr *, 2> VU::getWordInstrs(MachineInstr &W) {
   return Instrs;
 }
 
+void VU::dropCallOperands(MachineFunction &MF) {
+  for (MachineBasicBlock &MBB : MF)
+    for (MachineInstr &MI : MBB)
+      if (MI.getOpcode() == VU::CALL || MI.getOpcode() == VU::RET_JR)
+        for (unsigned K = MI.getNumOperands(); K-- > MI.getDesc().getNumOperands();)
+          if (MI.getOperand(K).isReg() && MI.getOperand(K).isUse())
+            MI.removeOperand(K);
+}
+
 int VU::getLoopCycles(ArrayRef<Word> Words, const TargetInstrInfo &TII,
                       const InstrItineraryData *Itin,
                       const TargetRegisterInfo &TRI) {

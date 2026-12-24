@@ -25,6 +25,7 @@
 
 #include "VU.h"
 #include "VUSubtarget.h"
+#include "VUWords.h"
 #include "llvm/ADT/DenseMap.h"
 #include "llvm/CodeGen/DFAPacketizer.h"
 #include "llvm/CodeGen/MachineFunctionPass.h"
@@ -152,6 +153,7 @@ bool VUPacketizer::runOnMachineFunction(MachineFunction &MF) {
   if (skipFunction(MF.getFunction()))
     return false;
 
+  VU::dropCallOperands(MF);
   const TargetInstrInfo *TII = MF.getSubtarget().getInstrInfo();
   MachineLoopInfo &MLI = getAnalysis<MachineLoopInfoWrapperPass>().getLI();
   VUPacketizerList Packetizer(MF, MLI);

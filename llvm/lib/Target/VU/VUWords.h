@@ -21,6 +21,7 @@ namespace llvm {
 class DebugLoc;
 class InstrItineraryData;
 class MachineBasicBlock;
+class MachineFunction;
 class MachineInstr;
 class TargetInstrInfo;
 class TargetRegisterInfo;
@@ -32,6 +33,11 @@ struct Word {
   /// The delay slot of the branch in the word before.
   bool DelaySlot = false;
 };
+
+/// Removes the registers of the arguments and results from the calls and
+/// returns of \p MF, once instructions no longer move across them but for a
+/// delay slot, which may write them.
+void dropCallOperands(MachineFunction &MF);
 
 /// Returns the instructions of the word \p W, which may be a bundle, without
 /// meta instructions.
